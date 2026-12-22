@@ -20,7 +20,7 @@
  * `process.env`, which is why the merge has to happen before Vite starts.
  */
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,21 +104,27 @@ export function isMainModule(moduleUrl) {
   }
 }
 
+function launchSpec(command, args, root) {
+  if (command !== "vite") return { command, args };
+  const script = join(root, "node_modules", "vite", "bin", "vite.js");
+  if (!existsSync(script)) {
+    console.error("[with-app-env] vite is not installed. From the repo folder run: npm install");
+    process.exit(1);
+  }
+  // Call the JS entry with node. Windows only ships a vite.cmd shim, and
+  // spawn("vite") cannot see it. A shell would, but Node 26 warns on that.
+  return { command: process.execPath, args: [script, ...args] };
+}
+
 function main(argv) {
   const [command, ...args] = argv;
   if (!command) {
     console.error("usage: node scripts/with-app-env.mjs <command> [args…]");
     process.exit(2);
   }
+  const spec = launchSpec(command, args, projectRoot());
   const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  // Windows ships bin shims as vite.cmd. spawn() without a shell only finds
-  // .exe, so `npm run dev` dies with ENOENT even after npm install.
-  const child = spawn(command, args, {
-    stdio: "inherit",
-    env,
-    shell: process.platform === "win32",
-    windowsHide: true,
-  });
+  const child = spawn(spec.command, spec.args, { stdio: "inherit", env });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));
