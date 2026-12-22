@@ -111,13 +111,25 @@ function main(argv) {
     process.exit(2);
   }
   const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  const child = spawn(command, args, { stdio: "inherit", env });
+  // Windows ships bin shims as vite.cmd. spawn() without a shell only finds
+  // .exe, so `npm run dev` dies with ENOENT even after npm install.
+  const child = spawn(command, args, {
+    stdio: "inherit",
+    env,
+    shell: process.platform === "win32",
+    windowsHide: true,
+  });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));
   }
   child.on("error", (err) => {
-    console.error(`[with-app-env] failed to run ${command}:`, err?.message || err);
+    const missing = err && "code" in err && err.code === "ENOENT";
+    console.error(
+      missing
+        ? `[with-app-env] failed to run ${command}: not found. From the repo folder run npm install, then npm run dev.`
+        : `[with-app-env] failed to run ${command}: ${err?.message || err}`,
+    );
     process.exit(127);
   });
   child.on("exit", (code, signal) => {
