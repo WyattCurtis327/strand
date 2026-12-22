@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { documentModel, toMarkdown } from "./analyze.ts";
+import { compileModel } from "./compile.ts";
+import { buildLineage } from "./lineage.ts";
+import { DEFAULT_SETTINGS, sampleProject } from "./sample.ts";
+
+test("northline models compile on databricks", () => {
+  const project = sampleProject();
+  const settings = { ...DEFAULT_SETTINGS };
+  const fct = compileModel("fct_order_lines", project, settings);
+  assert.equal(fct.warnings.length, 0, fct.warnings.join("\n"));
+  assert.match(fct.sql, /md5\(concat_ws\('-', cast\(lines\.order_line_id as string\)\)\)/);
+  assert.match(fct.sql, /`northline`\.`analytics`\.`int_order_payments`/);
+  assert.match(fct.sql, /'wholesale'/);
+  assert.match(fct.sql, /'2024-01-01'/);
+  assert.doesNotMatch(fct.sql, /is_active/);
+  assert.equal(fct.config.materialized, "table");
+  assert.equal(fct.config.uniqueKey, "order_line_id");
+  assert.deepEqual(fct.refs.sort(), ["dim_customers", "int_order_payments", "stg_order_lines"]);
+
+  const prod = compileModel("fct_order_lines", project, { ...settings, targetName: "prod" });
+  assert.match(prod.sql, /customers\.is_active/);
+
+  const charges = compileModel("stg_charges", project, settings);
+  assert.equal(charges.warnings.length, 0, charges.warnings.join("\n"));
+  assert.match(charges.sql, /'failed', 'voided'/);
+  assert.match(charges.sql, /`northline`\.`bronze_payments`\.`charges`/);
+
+  const incrementalOff = compileModel("int_order_payments", project, settings);
+  assert.equal(incrementalOff.warnings.length, 0, incrementalOff.warnings.join("\n"));
+  assert.doesNotMatch(incrementalOff.sql, /max\(ordered_at\)/);
+  assert.equal(incrementalOff.config.incrementalStrategy, "merge");
+
+  const incrementalOn = compileModel("int_order_payments", project, { ...settings, incremental: true });
+  assert.match(incrementalOn.sql, /from `northline`\.`analytics`\.`int_order_payments`/);
+  assert.match(incrementalOn.sql, /max\(ordered_at\)/);
+
+  const snow = compileModel("stg_orders", project, { ...settings, dialect: "snowflake" });
+  assert.match(snow.sql, /NORTHLINE\.BRONZE_ERP\.ORDERS/);
+
+  for (const model of project.models) {
+    const result = compileModel(model.name, project, settings);
+    assert.equal(result.warnings.length, 0, `${model.name}: ${result.warnings.join(" ")}`);
+    assert.ok(result.sql.length > 20, model.name);
+  }
+});
+
+test("unknown ref warns but still renders", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "orphan",
+    description: "",
+    sql: "select * from {{ ref('missing_model') }}\n",
+  });
+  const result = compileModel("orphan", project, { ...DEFAULT_SETTINGS });
+  assert.ok(result.warnings.some((w) => w.includes("missing_model")));
+  assert.match(result.sql, /`northline`\.`analytics`\.`missing_model`/);
+});
+
+test("for filter and else branch", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "loop_demo",
+    description: "",
+    sql: `{% set nums = [1, 2, 3] %}
+select
+{% for n in nums if n != 2 -%}
+{{ n }}{% if not loop.last %},{% endif %}
+{% endfor %}
+{% if false %}
+hidden
+{% else %}
+kept
+{% endif %}
+`,
+  });
+  const result = compileModel("loop_demo", project, { ...DEFAULT_SETTINGS });
+  assert.equal(result.warnings.length, 0, result.warnings.join("\n"));
+  assert.match(result.sql, /1,/);
+  assert.match(result.sql, /3/);
+  assert.doesNotMatch(result.sql, /\b2\b/);
+  assert.doesNotMatch(result.sql, /hidden/);
+  assert.match(result.sql, /kept/);
+});
+
+test("fct write-up names the grain, columns, and upstream", () => {
+  const project = sampleProject();
+  const compiled = compileModel("fct_order_lines", project, { ...DEFAULT_SETTINGS });
+  const doc = documentModel("fct_order_lines", "Line grain.", compiled, project);
+  assert.match(doc.grain, /order_line_id/);
+  const names = doc.blocks.flatMap((block) => block.columns.map((col) => col.name));
+  assert.ok(names.includes("recognized_amount"));
+  assert.ok(names.includes("order_line_sk"));
+  assert.ok(doc.upstream.some((item) => item.label === "dim_customers"));
+  assert.equal(doc.downstream.length, 0);
+  assert.match(doc.narrative, /fct_order_lines/);
+  const orders = documentModel(
+    "stg_orders",
+    "",
+    compileModel("stg_orders", project, { ...DEFAULT_SETTINGS }),
+    project,
+  );
+  assert.ok(orders.downstream.includes("int_order_payments"));
+  assert.ok(orders.downstream.includes("dim_customers"));
+});
+
+test("two-argument ref is external unless it names this project", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "bridge",
+    description: "",
+    sql: "select * from {{ ref('metrics', 'fct_revenue') }}\nunion all\nselect * from {{ ref('Northline', 'stg_orders') }}\n",
+  });
+  const result = compileModel("bridge", project, { ...DEFAULT_SETTINGS });
+  assert.deepEqual(result.packages, [{ package: "metrics", model: "fct_revenue" }]);
+  assert.ok(result.refs.includes("stg_orders"));
+  assert.match(result.sql, /`metrics`\.`fct_revenue`/);
+  assert.match(result.sql, /`northline`\.`analytics`\.`stg_orders`/);
+  assert.ok(result.warnings.some((warning) => warning.includes("metrics")));
+  const snow = compileModel("bridge", project, { ...DEFAULT_SETTINGS, dialect: "snowflake" });
+  assert.match(snow.sql, /METRICS\.FCT_REVENUE/);
+  const doc = documentModel("bridge", "", result, project);
+  assert.ok(doc.upstream.some((item) => item.kind === "package" && item.label === "metrics.fct_revenue"));
+});
+
+test("selected model documents the full lineage in order", () => {
+  const project = sampleProject();
+  const compiled = compileModel("fct_order_lines", project, { ...DEFAULT_SETTINGS });
+  const doc = documentModel("fct_order_lines", "Line grain.", compiled, project);
+  const labels = doc.path.map((step) => step.label);
+  const at = (label: string) => labels.indexOf(label);
+  assert.ok(at("erp.orders") >= 0);
+  assert.ok(at("erp.orders") < at("stg_orders"));
+  assert.ok(at("stg_orders") < at("int_order_payments"));
+  assert.ok(at("int_order_payments") < at("fct_order_lines"));
+  assert.equal(doc.path.find((step) => step.label === "fct_order_lines")?.place, "focus");
+  assert.equal(doc.path.filter((step) => step.place === "downstream").length, 0);
+  assert.match(doc.path.find((step) => step.label === "stg_orders")?.summary ?? "", /Order headers/);
+  const markdown = toMarkdown(doc, compiled.sql);
+  assert.match(markdown, /## Full lineage/);
+  assert.match(markdown, /erp\.orders/);
+
+  const payments = documentModel(
+    "int_order_payments",
+    "",
+    compileModel("int_order_payments", project, { ...DEFAULT_SETTINGS }),
+    project,
+  );
+  assert.ok(payments.path.some((step) => step.label === "fct_order_lines" && step.place === "downstream"));
+  assert.ok(payments.path.some((step) => step.label === "stg_charges" && step.place === "upstream"));
+
+  const focused = buildLineage(project, "int_order_payments");
+  const ids = focused.nodes.map((node) => node.id);
+  assert.ok(ids.includes("int_order_payments"));
+  assert.ok(ids.includes("fct_order_lines"));
+  assert.ok(!ids.includes("dim_customers"));
+});
+
+test("write-up explains jinja and transformation steps", () => {
+  const project = sampleProject();
+  const settings = { ...DEFAULT_SETTINGS };
+  const fact = documentModel("fct_order_lines", "", compileModel("fct_order_lines", project, settings), project);
+  assert.ok(fact.jinja.some((note) => note.title === "config"));
+  assert.ok(fact.jinja.some((note) => note.title === "ref" && note.note.includes("stg_order_lines")));
+  assert.ok(fact.jinja.some((note) => note.title === "var" && note.note.includes("wholesale")));
+  assert.ok(fact.jinja.some((note) => note.title === "surrogate key"));
+  assert.ok(fact.jinja.some((note) => note.title === "if" && /Target/.test(note.note)));
+  assert.ok(fact.steps.some((step) => step.title === "CTE lines" && /every column/.test(step.detail)));
+  assert.ok(fact.steps.some((step) => step.title === "Final select" && /inner join to orders/.test(step.detail)));
+  const markdown = toMarkdown(fact, "select 1");
+  assert.match(markdown, /## Jinja/);
+  assert.match(markdown, /## Transformation steps/);
+
+  const charges = documentModel("stg_charges", "", compileModel("stg_charges", project, settings), project);
+  assert.ok(charges.jinja.some((note) => note.title === "set"));
+  assert.ok(charges.jinja.some((note) => note.title === "for"));
+
+  const payments = documentModel(
+    "int_order_payments",
+    "",
+    compileModel("int_order_payments", project, settings),
+    project,
+  );
+  assert.ok(payments.jinja.some((note) => note.title === "if" && /Incremental switch/.test(note.note)));
+  assert.ok(payments.jinja.some((note) => note.title === "this"));
+  assert.ok(payments.steps.some((step) => step.title === "CTE charges" && /Groups by order_id/.test(step.detail)));
+});

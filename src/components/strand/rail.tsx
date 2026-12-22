@@ -1,0 +1,380 @@
+import { useRef, useState } from "react";
+import { inferLayer, LAYER_LABEL, type SourceDef } from "@/lib/dbt/compile";
+import { loadGithubProject, projectFromFiles, readChosenFiles } from "@/lib/dbt/project-import";
+import { useStrand } from "@/lib/dbt/store";
+import { Button, controlClass, cx, FieldLabel } from "./ui";
+
+export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const project = useStrand((s) => s.project);
+  const selected = useStrand((s) => s.selected);
+  const setSelected = useStrand((s) => s.setSelected);
+  const setTab = useStrand((s) => s.setTab);
+  const renameProject = useStrand((s) => s.renameProject);
+  const addModel = useStrand((s) => s.addModel);
+  const deleteModel = useStrand((s) => s.deleteModel);
+  const importModels = useStrand((s) => s.importModels);
+  const loadProject = useStrand((s) => s.loadProject);
+  const settings = useStrand((s) => s.settings);
+  const reset = useStrand((s) => s.reset);
+  const updateVar = useStrand((s) => s.updateVar);
+  const addVar = useStrand((s) => s.addVar);
+  const removeVar = useStrand((s) => s.removeVar);
+  const addSource = useStrand((s) => s.addSource);
+  const removeSource = useStrand((s) => s.removeSource);
+
+  const [query, setQuery] = useState("");
+  const [draft, setDraft] = useState("");
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [sourceDraft, setSourceDraft] = useState({ source: "erp", table: "", schema: "bronze_erp" });
+  const fileRef = useRef<HTMLInputElement>(null);
+  const folderRef = useRef<HTMLInputElement>(null);
+  const [locator, setLocator] = useState("");
+  const [branch, setBranch] = useState("");
+  const [loadStatus, setLoadStatus] = useState<string | null>(null);
+  const [loadIssues, setLoadIssues] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const needle = query.trim().toLowerCase();
+  const models = project.models.filter((model) => !needle || model.name.toLowerCase().includes(needle));
+
+  function choose(name: string) {
+    setSelected(name);
+    onClose();
+  }
+
+  function applyLoaded(loaded: Awaited<ReturnType<typeof loadGithubProject>>) {
+    loadProject(loaded.project, { database: loaded.database, schema: loaded.schema });
+    setLoadIssues(loaded.issues);
+    const count = loaded.project.models.length;
+    setLoadStatus(`Loaded ${count} model${count === 1 ? "" : "s"} from ${loaded.project.name}.`);
+  }
+
+  async function onFolder(list: FileList | null) {
+    if (!list?.length) return;
+    setLoading(true);
+    setLoadStatus(null);
+    setLoadIssues([]);
+    try {
+      const files = await readChosenFiles(list);
+      const first = [...list].find((file) => (file as File & { webkitRelativePath?: string }).webkitRelativePath);
+      const root = (first as File & { webkitRelativePath?: string } | undefined)?.webkitRelativePath?.split("/")[0];
+      const loaded = projectFromFiles(files, { kind: "folder", label: root || "Local folder" });
+      if (!loaded.project.models.length && !loaded.project.sources.length) {
+        setLoadIssues(loaded.issues);
+        setLoadStatus(loaded.issues[0] ?? "No dbt project was found in that folder.");
+        return;
+      }
+      applyLoaded(loaded);
+    } catch (error) {
+      setLoadStatus(error instanceof Error ? error.message : "Could not read that folder.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <aside
+      className={cx(
+        "z-20 min-h-0 flex-col border-border bg-surface",
+        open ? "fixed inset-0 flex" : "hidden",
+        "md:static md:flex md:w-72 md:shrink-0 md:border-r",
+      )}
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 md:py-4">
+        <label className="min-w-0 flex-1">
+          <FieldLabel>Project</FieldLabel>
+          <input
+            value={project.name}
+            onChange={(event) => renameProject(event.target.value)}
+            className={cx(controlClass, "mt-1")}
+            aria-label="Project name"
+          />
+        </label>
+        <Button className="mt-5 md:hidden" variant="ghost" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+      <form
+        className="space-y-2 border-b border-border px-4 py-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setLoading(true);
+          setLoadStatus(null);
+          setLoadIssues([]);
+          void loadGithubProject(locator, branch)
+            .then((loaded) => applyLoaded(loaded))
+            .catch((error: unknown) => {
+              setLoadStatus(error instanceof Error ? error.message : "Could not load that repository.");
+            })
+            .finally(() => setLoading(false));
+        }}
+      >
+        <FieldLabel>Reference a dbt project</FieldLabel>
+        <input
+          value={locator}
+          onChange={(event) => setLocator(event.target.value)}
+          placeholder="owner/repo or github.com URL"
+          aria-label="GitHub repository"
+          className={cx(controlClass, "mt-1 font-mono")}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+        <div className="flex gap-2">
+          <input
+            value={branch}
+            onChange={(event) => setBranch(event.target.value)}
+            placeholder="branch"
+            aria-label="Branch"
+            className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+          />
+          <Button type="submit" variant="primary" disabled={loading}>
+            {loading ? "Loading" : "Load"}
+          </Button>
+        </div>
+        <input
+          ref={(node) => {
+            folderRef.current = node;
+            node?.setAttribute("webkitdirectory", "");
+          }}
+          type="file"
+          multiple
+          className="sr-only"
+          aria-label="dbt project folder"
+          onChange={(event) => {
+            void onFolder(event.target.files);
+            event.target.value = "";
+          }}
+        />
+        <Button className="w-full" disabled={loading} onClick={() => folderRef.current?.click()}>
+          Choose folder
+        </Button>
+        <p className="text-sm text-subtle">Public repos load in the browser. Private projects need the folder.</p>
+        {project.reference ? (
+          <p className="truncate font-mono text-sm text-muted">
+            {project.reference.href ? (
+              <a href={project.reference.href} target="_blank" rel="noreferrer" className="underline-offset-4 hover:underline">
+                {project.reference.label}
+              </a>
+            ) : (
+              project.reference.label
+            )}
+          </p>
+        ) : null}
+        {loadStatus ? (
+          <p role="status" className="text-sm text-muted">
+            {loadStatus}
+          </p>
+        ) : null}
+        {loadIssues.length ? (
+          <ul className="space-y-1 text-sm text-subtle">
+            {loadIssues.slice(0, 4).map((issue) => (
+              <li key={issue}>{issue}</li>
+            ))}
+          </ul>
+        ) : null}
+      </form>
+      <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
+        <label className="block px-1">
+          <span className="sr-only">Search models</span>
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search models"
+            className={controlClass}
+          />
+        </label>
+        <p className="mt-4 px-1 text-sm text-subtle">Models</p>
+        <ul className="mt-1">
+          {models.map((model) => {
+            const active = model.name === selected;
+            return (
+              <li key={model.name}>
+                <button
+                  type="button"
+                  onClick={() => choose(model.name)}
+                  className={cx(
+                    "flex min-h-11 w-full items-center justify-between gap-2 rounded-sm px-2 text-left",
+                    active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
+                  )}
+                >
+                  <span className="truncate font-mono text-sm">{model.name}</span>
+                  <span className="shrink-0 text-sm text-subtle">{LAYER_LABEL[inferLayer(model.name)]}</span>
+                </button>
+              </li>
+            );
+          })}
+          {models.length === 0 ? <li className="px-2 py-3 text-sm text-subtle">No models match.</li> : null}
+        </ul>
+
+        <form
+          className="mt-3 flex gap-2 px-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const error = addModel(draft);
+            setDraftError(error);
+            if (!error) {
+              setDraft("");
+              setTab("compile");
+              onClose();
+            }
+          }}
+        >
+          <input
+            value={draft}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setDraftError(null);
+            }}
+            placeholder="new_model"
+            aria-label="New model name"
+            className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+          />
+          <Button type="submit" variant="primary">
+            Add
+          </Button>
+        </form>
+        {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
+        {selected ? (
+          <div className="mt-2 px-1">
+            {confirming === selected ? (
+              <div className="flex gap-2">
+                <Button variant="quiet" onClick={() => deleteModel(selected)}>
+                  Delete {selected}
+                </Button>
+                <Button variant="ghost" onClick={() => setConfirming(null)}>
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button variant="ghost" onClick={() => setConfirming(selected)}>
+                Delete model
+              </Button>
+            )}
+          </div>
+        ) : null}
+
+        <p className="mt-6 px-1 text-sm text-subtle">Sources</p>
+        <ul className="mt-1">
+          {project.sources.map((source) => (
+            <li key={`${source.source}.${source.table}`} className="flex items-center justify-between gap-2 px-2 py-1">
+              <span className="min-w-0">
+                <span className="block truncate font-mono text-sm text-fg">
+                  {source.source}.{source.table}
+                </span>
+                <span className="block truncate text-sm text-subtle">
+                  {source.database}.{source.schema}
+                </span>
+              </span>
+              <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ul>
+        <form
+          className="mt-2 grid grid-cols-2 gap-2 px-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const source: SourceDef = {
+              source: sourceDraft.source.trim(),
+              table: sourceDraft.table.trim(),
+              schema: sourceDraft.schema.trim() || sourceDraft.source.trim(),
+              database: settings.database || "analytics",
+              description: "",
+            };
+            if (!/^[A-Za-z_]\w*$/.test(source.source) || !/^[A-Za-z_]\w*$/.test(source.table)) return;
+            addSource(source);
+            setSourceDraft({ ...sourceDraft, table: "" });
+          }}
+        >
+          <input
+            value={sourceDraft.source}
+            onChange={(event) => setSourceDraft({ ...sourceDraft, source: event.target.value })}
+            aria-label="Source name"
+            placeholder="source"
+            className={cx(controlClass, "font-mono")}
+          />
+          <input
+            value={sourceDraft.table}
+            onChange={(event) => setSourceDraft({ ...sourceDraft, table: event.target.value })}
+            aria-label="Source table"
+            placeholder="table"
+            className={cx(controlClass, "font-mono")}
+          />
+          <input
+            value={sourceDraft.schema}
+            onChange={(event) => setSourceDraft({ ...sourceDraft, schema: event.target.value })}
+            aria-label="Source schema"
+            placeholder="schema"
+            className={cx(controlClass, "col-span-2 font-mono")}
+          />
+          <Button type="submit" className="col-span-2">
+            Add source
+          </Button>
+        </form>
+
+        <p className="mt-6 px-1 text-sm text-subtle">Vars</p>
+        <ul className="mt-1 space-y-2 px-1">
+          {project.vars.map((row, index) => (
+            <li key={index} className="flex gap-2">
+              <input
+                value={row.key}
+                onChange={(event) => updateVar(index, { key: event.target.value })}
+                aria-label={`Var ${index + 1} name`}
+                placeholder="name"
+                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+              />
+              <input
+                value={row.value}
+                onChange={(event) => updateVar(index, { value: event.target.value })}
+                aria-label={`Var ${index + 1} value`}
+                placeholder="value"
+                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+              />
+              <Button variant="ghost" onClick={() => removeVar(index)} aria-label={`Remove var ${row.key || index + 1}`}>
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ul>
+        <div className="mt-2 px-1">
+          <Button variant="ghost" onClick={addVar}>
+            Add var
+          </Button>
+        </div>
+      </div>
+      <div className="flex gap-2 border-t border-border p-3">
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".sql,text/plain"
+          multiple
+          className="sr-only"
+          onChange={(event) => {
+            const files = [...(event.target.files ?? [])];
+            void Promise.all(
+              files.map(async (file) => ({
+                name: file.name.replace(/\.sql$/i, ""),
+                sql: await file.text(),
+              })),
+            ).then((imported) => {
+              importModels(imported);
+              onClose();
+            });
+            event.target.value = "";
+          }}
+        />
+        <Button className="flex-1" onClick={() => fileRef.current?.click()}>
+          Upload SQL
+        </Button>
+        <Button className="flex-1" onClick={reset}>
+          Reset sample
+        </Button>
+      </div>
+    </aside>
+  );
+}

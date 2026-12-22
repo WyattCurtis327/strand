@@ -1,0 +1,171 @@
+import { create } from "zustand";
+import { createJSONStorage, persist } from "zustand/middleware";
+import type { CompileSettings, ModelDef, Project, SourceDef } from "./compile";
+import { DEFAULT_SETTINGS, sampleProject } from "./sample";
+
+export type TabId = "compile" | "lineage" | "docs";
+
+type StrandState = {
+  project: Project;
+  settings: CompileSettings;
+  selected: string;
+  tab: TabId;
+  hydrated: boolean;
+  setHydrated: (value: boolean) => void;
+  setTab: (tab: TabId) => void;
+  setSelected: (name: string) => void;
+  updateSettings: (patch: Partial<CompileSettings>) => void;
+  renameProject: (name: string) => void;
+  updateSql: (name: string, sql: string) => void;
+  updateDescription: (name: string, description: string) => void;
+  addModel: (name: string) => string | null;
+  deleteModel: (name: string) => void;
+  importModels: (models: { name: string; sql: string }[]) => void;
+  loadProject: (project: Project, patch?: Partial<CompileSettings>) => void;
+  updateVar: (index: number, patch: { key?: string; value?: string }) => void;
+  addVar: () => void;
+  removeVar: (index: number) => void;
+  addSource: (source: SourceDef) => void;
+  removeSource: (source: string, table: string) => void;
+  reset: () => void;
+};
+
+const memoryStorage: Storage = {
+  length: 0,
+  clear() {},
+  getItem() {
+    return null;
+  },
+  key() {
+    return null;
+  },
+  removeItem() {},
+  setItem() {},
+};
+
+function storage(): Storage {
+  if (typeof window === "undefined") return memoryStorage;
+  return window.localStorage;
+}
+
+const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export const useStrand = create<StrandState>()(
+  persist(
+    (set, get) => ({
+      project: sampleProject(),
+      settings: { ...DEFAULT_SETTINGS },
+      selected: "fct_order_lines",
+      tab: "compile",
+      hydrated: false,
+      setHydrated: (hydrated) => set({ hydrated }),
+      setTab: (tab) => set({ tab }),
+      setSelected: (selected) => set({ selected }),
+      updateSettings: (patch) => set({ settings: { ...get().settings, ...patch } }),
+      renameProject: (name) => set({ project: { ...get().project, name } }),
+      updateSql: (name, sql) =>
+        set({
+          project: {
+            ...get().project,
+            models: get().project.models.map((model) => (model.name === name ? { ...model, sql } : model)),
+          },
+        }),
+      updateDescription: (name, description) =>
+        set({
+          project: {
+            ...get().project,
+            models: get().project.models.map((model) =>
+              model.name === name ? { ...model, description } : model,
+            ),
+          },
+        }),
+      addModel: (raw) => {
+        const name = raw.trim();
+        if (!NAME_RE.test(name)) return "Use a letter or underscore, then letters, numbers, or underscores.";
+        if (get().project.models.some((model) => model.name === name)) return "That model name is already in the project.";
+        const model: ModelDef = {
+          name,
+          description: "",
+          sql: `{{ config(materialized='view') }}\n\nselect\n    *\nfrom {{ ref('stg_orders') }}\n`,
+        };
+        set({
+          project: { ...get().project, models: [...get().project.models, model] },
+          selected: name,
+          tab: "compile",
+        });
+        return null;
+      },
+      deleteModel: (name) => {
+        const models = get().project.models.filter((model) => model.name !== name);
+        const selected = get().selected === name ? (models[0]?.name ?? "") : get().selected;
+        set({ project: { ...get().project, models }, selected });
+      },
+      importModels: (incoming) => {
+        if (!incoming.length) return;
+        const models = [...get().project.models];
+        for (const item of incoming) {
+          const name = item.name.trim();
+          if (!NAME_RE.test(name)) continue;
+          const index = models.findIndex((model) => model.name === name);
+          if (index >= 0) models[index] = { ...models[index], sql: item.sql };
+          else models.push({ name, sql: item.sql, description: "" });
+        }
+        set({
+          project: { ...get().project, models },
+          selected: incoming[0] ? incoming[0].name.replace(/\.sql$/i, "") : get().selected,
+          tab: "compile",
+        });
+      },
+      loadProject: (project, patch) => {
+        const selected =
+          project.models.find((model) => /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
+          project.models[0]?.name ??
+          "";
+        set({
+          project,
+          selected,
+          tab: "compile",
+          settings: patch ? { ...get().settings, ...patch } : get().settings,
+        });
+      },
+      updateVar: (index, patch) => {
+        const vars = get().project.vars.map((row, i) => (i === index ? { ...row, ...patch } : row));
+        set({ project: { ...get().project, vars } });
+      },
+      addVar: () => set({ project: { ...get().project, vars: [...get().project.vars, { key: "", value: "" }] } }),
+      removeVar: (index) =>
+        set({ project: { ...get().project, vars: get().project.vars.filter((_, i) => i !== index) } }),
+      addSource: (source) => {
+        const sources = get().project.sources.filter(
+          (item) => !(item.source === source.source && item.table === source.table),
+        );
+        set({ project: { ...get().project, sources: [...sources, source] } });
+      },
+      removeSource: (source, table) =>
+        set({
+          project: {
+            ...get().project,
+            sources: get().project.sources.filter((item) => !(item.source === source && item.table === table)),
+          },
+        }),
+      reset: () =>
+        set({
+          project: sampleProject(),
+          settings: { ...DEFAULT_SETTINGS },
+          selected: "fct_order_lines",
+          tab: "compile",
+        }),
+    }),
+    {
+      name: "strand-project-v1",
+      skipHydration: true,
+      storage: createJSONStorage(storage),
+      partialize: (state) => ({
+        project: state.project,
+        settings: state.settings,
+        selected: state.selected,
+        tab: state.tab,
+      }),
+    },
+  ),
+);

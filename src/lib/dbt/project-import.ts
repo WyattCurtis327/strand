@@ -1,0 +1,441 @@
+import { parse, parseAllDocuments } from "yaml";
+import type { ModelDef, Project, ProjectReference, SourceDef } from "./compile";
+
+export type TextFile = { path: string; text: string };
+
+export type GithubLocator = {
+  owner: string;
+  repo: string;
+  ref: string;
+  subdir: string;
+};
+
+export type LoadedProject = {
+  project: Project;
+  database: string;
+  schema: string;
+  issues: string[];
+};
+
+const MAX_SQL = 150;
+const MAX_BYTES = 250_000;
+
+export function parseProjectLocator(input: string, branch = ""): GithubLocator | { error: string } {
+  const raw = input.trim();
+  if (!raw) return { error: "Paste a GitHub repository, or choose a local dbt folder." };
+  const forcedBranch = branch.trim();
+  let url: URL | null = null;
+  try {
+    url = new URL(raw.includes("://") ? raw : `https://${raw}`);
+  } catch {
+    url = null;
+  }
+  if (url && /(^|\.)github\.com$/i.test(url.hostname)) {
+    const parts = url.pathname.split("/").filter(Boolean);
+    const owner = parts[0];
+    const repo = parts[1]?.replace(/\.git$/i, "");
+    if (!owner || !repo) return { error: "That GitHub URL needs an owner and a repository." };
+    let ref = forcedBranch;
+    let subdir = "";
+    if (parts[2] === "tree" || parts[2] === "blob") {
+      ref = ref || decodeURIComponent(parts[3] ?? "");
+      subdir = parts.slice(4).map(decodeURIComponent).join("/");
+      if (parts[2] === "blob") subdir = subdir.split("/").slice(0, -1).join("/");
+    }
+    return { owner, repo, ref, subdir };
+  }
+  const bits = raw.replace(/\.git$/i, "").split("/").filter(Boolean);
+  if (bits.length >= 2 && !raw.includes(" ") && !raw.includes("\\")) {
+    return { owner: bits[0], repo: bits[1], ref: forcedBranch, subdir: bits.slice(2).join("/") };
+  }
+  return { error: "Use owner/repo, a github.com URL, or choose a folder." };
+}
+
+type Spec = {
+  name: string;
+  modelPaths: string[];
+  macroPaths: string[];
+  snapshotPaths: string[];
+  vars: { key: string; value: string }[];
+  schema: string | null;
+  database: string | null;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function stringList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return items.length ? items : null;
+}
+
+function flattenVars(value: unknown, prefix = ""): { key: string; value: string }[] {
+  const record = asRecord(value);
+  if (!record) return [];
+  const rows: { key: string; value: string }[] = [];
+  for (const [key, item] of Object.entries(record)) {
+    const name = prefix ? `${prefix}.${key}` : key;
+    if (item == null) continue;
+    if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
+      rows.push({ key: name, value: String(item) });
+    } else if (Array.isArray(item)) {
+      rows.push({ key: name, value: item.map((part) => String(part)).join(",") });
+    } else {
+      rows.push(...flattenVars(item, name));
+    }
+  }
+  return rows;
+}
+
+function plusString(block: Record<string, unknown> | null, key: string): string | null {
+  if (!block) return null;
+  const value = block[`+${key}`] ?? block[key];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function parseDocuments(text: string): unknown[] {
+  try {
+    return parseAllDocuments(text).map((doc) => doc.toJS());
+  } catch {
+    try {
+      return [parse(text)];
+    } catch {
+      return [];
+    }
+  }
+}
+
+function parseDbtProject(text: string): Spec {
+  const doc = asRecord(parseDocuments(text)[0]) ?? {};
+  const name = typeof doc.name === "string" && doc.name.trim() ? doc.name.trim() : "project";
+  const models = asRecord(doc.models);
+  const projectModels = models ? asRecord(models[name]) : null;
+  return {
+    name,
+    modelPaths: stringList(doc["model-paths"] ?? doc["source-paths"]) ?? ["models"],
+    macroPaths: stringList(doc["macro-paths"]) ?? ["macros"],
+    snapshotPaths: stringList(doc["snapshot-paths"]) ?? ["snapshots"],
+    vars: flattenVars(doc.vars),
+    schema: plusString(projectModels, "schema") ?? plusString(models, "schema"),
+    database: plusString(projectModels, "database") ?? plusString(models, "database"),
+  };
+}
+
+function parsePackages(text: string): string[] {
+  const names: string[] = [];
+  for (const doc of parseDocuments(text)) {
+    const root = asRecord(doc);
+    const list = root && Array.isArray(root.packages) ? root.packages : [];
+    for (const item of list) {
+      const record = asRecord(item);
+      if (!record) continue;
+      if (typeof record.package === "string") names.push(record.package);
+      else if (typeof record.git === "string") names.push(record.git);
+    }
+  }
+  return names;
+}
+
+type YamlModel = { description: string; columns: { name: string; description: string }[] };
+
+function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<string, YamlModel> } {
+  const sources: SourceDef[] = [];
+  const models = new Map<string, YamlModel>();
+  for (const doc of parseDocuments(text)) {
+    const root = asRecord(doc);
+    if (!root) continue;
+    if (Array.isArray(root.sources)) {
+      for (const source of root.sources) {
+        const block = asRecord(source);
+        if (!block || typeof block.name !== "string") continue;
+        const database = typeof block.database === "string" ? block.database : "";
+        const schema = typeof block.schema === "string" ? block.schema : block.name;
+        const tables = Array.isArray(block.tables) ? block.tables : [];
+        for (const table of tables) {
+          const row = asRecord(table);
+          if (!row || typeof row.name !== "string") continue;
+          const identifier =
+            typeof row.identifier === "string" && row.identifier.trim() && row.identifier.trim() !== row.name
+              ? row.identifier.trim()
+              : undefined;
+          sources.push({
+            source: block.name,
+            table: row.name,
+            database,
+            schema,
+            description: typeof row.description === "string" ? row.description.trim() : "",
+            ...(identifier ? { identifier } : {}),
+          });
+        }
+      }
+    }
+    if (Array.isArray(root.models)) {
+      for (const model of root.models) {
+        const block = asRecord(model);
+        if (!block || typeof block.name !== "string") continue;
+        const columns = Array.isArray(block.columns)
+          ? block.columns.flatMap((column) => {
+              const row = asRecord(column);
+              if (!row || typeof row.name !== "string") return [];
+              return [{ name: row.name, description: typeof row.description === "string" ? row.description.trim() : "" }];
+            })
+          : [];
+        models.set(block.name, {
+          description: typeof block.description === "string" ? block.description.trim() : "",
+          columns,
+        });
+      }
+    }
+  }
+  return { sources, models };
+}
+
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+}
+
+function chooseRoot(files: TextFile[], hinted: string): { root: string; projectText: string | null } {
+  const projects = files.filter((file) => /(^|\/)dbt_project\.ya?ml$/i.test(file.path));
+  const hint = hinted.replace(/\/+$/, "");
+  const dirOf = (path: string) => path.replace(/\/?dbt_project\.ya?ml$/i, "");
+  if (projects.length) {
+    const ranked = projects
+      .map((file) => ({ file, dir: dirOf(file.path) }))
+      .sort((a, b) => a.dir.length - b.dir.length);
+    const exact = ranked.find((item) => item.dir === hint);
+    if (exact) return { root: exact.dir, projectText: exact.file.text };
+    if (hint) {
+      const child = ranked.find((item) => item.dir.startsWith(`${hint}/`));
+      if (child) return { root: child.dir, projectText: child.file.text };
+      const parent = [...ranked].reverse().find((item) => hint === item.dir || hint.startsWith(item.dir ? `${item.dir}/` : ""));
+      if (parent) return { root: parent.dir, projectText: parent.file.text };
+    }
+    return { root: ranked[0].dir, projectText: ranked[0].file.text };
+  }
+  const modelFile = files.find((file) => /(^|\/)models\//.test(file.path));
+  if (modelFile) {
+    const index = modelFile.path.indexOf("/models/");
+    return { root: index > 0 ? modelFile.path.slice(0, index) : "", projectText: null };
+  }
+  return { root: hint, projectText: null };
+}
+
+function underRoot(path: string, root: string): boolean {
+  if (!root) return true;
+  return path === root || path.startsWith(`${root}/`);
+}
+
+function relative(path: string, root: string): string {
+  if (!root) return path;
+  return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+}
+
+function inPaths(path: string, roots: string[]): boolean {
+  return roots.some((root) => {
+    const clean = root.replace(/^\.?\//, "").replace(/\/+$/, "");
+    return path === clean || path.startsWith(`${clean}/`);
+  });
+}
+
+export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReference, hintedDir = ""): LoadedProject {
+  const files = rawFiles
+    .map((file) => ({ path: normalizePath(file.path), text: file.text }))
+    .filter((file) => file.path && !file.path.split("/").includes("target") && !file.path.split("/").includes("dbt_packages"));
+  const issues: string[] = [];
+  const { root, projectText } = chooseRoot(files, hintedDir);
+  const spec = projectText
+    ? parseDbtProject(projectText)
+    : {
+        name: (root.split("/").filter(Boolean).pop() || reference.label.split("/").filter(Boolean).pop() || "project").replace(
+          /[^A-Za-z0-9_]/g,
+          "_",
+        ),
+        modelPaths: ["models"],
+        macroPaths: ["macros"],
+        snapshotPaths: ["snapshots"],
+        vars: [],
+        schema: null,
+        database: null,
+      };
+  if (!/^[A-Za-z_]/.test(spec.name)) spec.name = `project_${spec.name}`;
+
+  const packageFile = files.find((file) => underRoot(file.path, root) && /(^|\/)packages\.ya?ml$/i.test(file.path));
+  const packageNames = packageFile ? parsePackages(packageFile.text) : [];
+  if (packageNames.length) {
+    issues.push(`Depends on ${packageNames.join(", ")}. Package models are not loaded; refs to them still show in lineage.`);
+  }
+
+  const relevant = files.filter((file) => underRoot(file.path, root));
+  const docPaths = [...spec.modelPaths, ...spec.snapshotPaths];
+  const sources: SourceDef[] = [];
+  const described = new Map<string, YamlModel>();
+  for (const file of relevant) {
+    const rel = relative(file.path, root);
+    if (!/\.ya?ml$/i.test(rel) || /dbt_project\.ya?ml$/i.test(rel) || /packages\.ya?ml$/i.test(rel)) continue;
+    if (!inPaths(rel, docPaths)) continue;
+    const docs = readSchemaDocs(file.text);
+    sources.push(...docs.sources);
+    for (const [name, model] of docs.models) described.set(name, model);
+  }
+
+  const sql = relevant
+    .filter((file) => {
+      const rel = relative(file.path, root);
+      return /\.sql$/i.test(rel) && inPaths(rel, docPaths);
+    })
+    .sort((a, b) => a.path.localeCompare(b.path));
+  if (sql.length > MAX_SQL) {
+    issues.push(`Loaded the first ${MAX_SQL} models of ${sql.length}. Narrow the folder if you need the rest.`);
+  }
+  const taken = new Set<string>();
+  const models: ModelDef[] = [];
+  for (const file of sql.slice(0, MAX_SQL)) {
+    const stem = file.path.split("/").pop()?.replace(/\.sql$/i, "") ?? "model";
+    let name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(stem) ? stem : stem.replace(/[^A-Za-z0-9_]/g, "_");
+    if (!/^[A-Za-z_]/.test(name)) name = `model_${name}`;
+    if (taken.has(name)) {
+      let n = 2;
+      while (taken.has(`${name}_${n}`)) n += 1;
+      issues.push(`${name} is defined more than once. The extra file is loaded as ${name}_${n}.`);
+      name = `${name}_${n}`;
+    }
+    taken.add(name);
+    const doc = described.get(stem) ?? described.get(name);
+    models.push({
+      name,
+      sql: file.text,
+      description: doc?.description ?? "",
+      columns: doc?.columns?.length ? doc.columns : undefined,
+    });
+  }
+
+  if (!models.length && !sources.length) {
+    issues.unshift("No models or sources were found. Point at the folder that contains dbt_project.yml.");
+  }
+
+  const database = spec.database || sources.find((source) => source.database)?.database || spec.name;
+  for (const source of sources) {
+    if (!source.database) source.database = database;
+  }
+
+  return {
+    project: {
+      name: spec.name,
+      models,
+      sources,
+      vars: spec.vars,
+      reference,
+    },
+    database,
+    schema: spec.schema || "analytics",
+    issues,
+  };
+}
+
+function rawUrl(locator: GithubLocator, sha: string, path: string): string {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return `https://raw.githubusercontent.com/${locator.owner}/${locator.repo}/${sha}/${encoded}`;
+}
+
+function projectFileForRoot(path: string, root: string): boolean {
+  return /dbt_project\.ya?ml$/i.test(path) && path.replace(/\/?dbt_project\.ya?ml$/i, "") === root;
+}
+
+type TreeEntry = { path?: string; type?: string; size?: number };
+
+async function githubJson(url: string): Promise<unknown> {
+  const response = await fetch(url, {
+    headers: { Accept: "application/vnd.github+json" },
+  });
+  if (response.status === 404) throw new Error("That repository is not public, or the path is wrong. Private projects need a folder upload.");
+  if (response.status === 403) {
+    throw new Error("GitHub rate-limited this browser. Wait a little, or choose the project folder instead.");
+  }
+  if (!response.ok) throw new Error(`GitHub returned ${response.status} for that repository.`);
+  return response.json();
+}
+
+export async function loadGithubProject(input: string, branch = ""): Promise<LoadedProject> {
+  const locator = parseProjectLocator(input, branch);
+  if ("error" in locator) throw new Error(locator.error);
+  const resolved: GithubLocator = locator;
+  const repoUrl = `https://api.github.com/repos/${resolved.owner}/${resolved.repo}`;
+  const meta = asRecord(await githubJson(repoUrl));
+  const defaultBranch = meta && typeof meta.default_branch === "string" ? meta.default_branch : "main";
+  const ref = resolved.ref || defaultBranch;
+  const commit = asRecord(await githubJson(`${repoUrl}/commits/${encodeURIComponent(ref)}`));
+  const sha = commit && typeof commit.sha === "string" ? commit.sha : ref;
+  const treeBody = asRecord(await githubJson(`${repoUrl}/git/trees/${sha}?recursive=1`));
+  const tree = Array.isArray(treeBody?.tree) ? (treeBody.tree as TreeEntry[]) : [];
+  if (treeBody?.truncated === true) {
+    throw new Error("That repository tree is too large to scan. Paste a github.com URL that includes the dbt folder.");
+  }
+  const wanted = tree.filter((item) => {
+    if (item.type !== "blob" || !item.path) return false;
+    if ((item.size ?? 0) > MAX_BYTES) return false;
+    const path = item.path;
+    if (path.split("/").includes("dbt_packages") || path.split("/").includes("target")) return false;
+    return /(^|\/)dbt_project\.ya?ml$/i.test(path) || /(^|\/)packages\.ya?ml$/i.test(path) || /\.(sql|ya?ml)$/i.test(path);
+  });
+  const rootGuess = chooseRoot(
+    wanted.filter((item) => item.path && /dbt_project\.ya?ml$/i.test(item.path)).map((item) => ({ path: item.path ?? "", text: "" })),
+    resolved.subdir,
+  );
+  const root = rootGuess.root;
+  const projectPath = wanted.find((item) => item.path && projectFileForRoot(item.path, root))?.path;
+  const seed: TextFile[] = [];
+  if (projectPath) {
+    const response = await fetch(rawUrl(resolved, sha, projectPath));
+    if (response.ok) seed.push({ path: projectPath, text: await response.text() });
+  }
+  const spec = seed[0] ? parseDbtProject(seed[0].text) : null;
+  const keep = spec
+    ? [...spec.modelPaths, ...spec.snapshotPaths, ...spec.macroPaths]
+    : ["models", "snapshots", "macros"];
+  const fetchPaths = wanted
+    .map((item) => item.path ?? "")
+    .filter((path) => path && underRoot(path, root) && path !== projectPath)
+    .filter((path) => {
+      const rel = relative(path, root);
+      if (/packages\.ya?ml$/i.test(rel)) return true;
+      return /\.(sql|ya?ml)$/i.test(rel) && inPaths(rel, keep);
+    });
+  const files: TextFile[] = [...seed];
+  let cursor = 0;
+  async function worker() {
+    while (cursor < fetchPaths.length) {
+      const index = cursor;
+      cursor += 1;
+      const path = fetchPaths[index];
+      const response = await fetch(rawUrl(resolved, sha, path));
+      if (!response.ok) continue;
+      files.push({ path, text: await response.text() });
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, fetchPaths.length) }, () => worker()));
+  const sub = resolved.subdir ? `/${resolved.subdir}` : "";
+  const loaded = projectFromFiles(files, {
+    kind: "github",
+    label: `${resolved.owner}/${resolved.repo}${sub}`,
+    href: `https://github.com/${resolved.owner}/${resolved.repo}/tree/${ref}${sub}`,
+  }, root);
+  if (!loaded.project.models.length && !loaded.project.sources.length) {
+    throw new Error(loaded.issues[0] ?? "No dbt project was found there.");
+  }
+  return loaded;
+}
+
+export async function readChosenFiles(list: FileList): Promise<TextFile[]> {
+  const files = [...list];
+  const out: TextFile[] = [];
+  for (const file of files) {
+    const named = file as File & { webkitRelativePath?: string };
+    const path = named.webkitRelativePath || file.name;
+    if (!/\.(sql|ya?ml)$/i.test(path)) continue;
+    if (file.size > MAX_BYTES) continue;
+    out.push({ path, text: await file.text() });
+  }
+  return out;
+}

@@ -1,0 +1,1097 @@
+export type Dialect = "databricks" | "snowflake" | "bigquery" | "postgres";
+
+export type CompileSettings = {
+  dialect: Dialect;
+  targetName: string;
+  database: string;
+  schema: string;
+  incremental: boolean;
+};
+
+export type SourceDef = {
+  source: string;
+  table: string;
+  database: string;
+  schema: string;
+  description: string;
+  identifier?: string;
+};
+
+export type ModelDef = {
+  name: string;
+  sql: string;
+  description: string;
+  columns?: { name: string; description: string }[];
+};
+
+export type ProjectReference = {
+  kind: "github" | "folder" | "sample";
+  label: string;
+  href?: string;
+};
+
+export type Project = {
+  name: string;
+  models: ModelDef[];
+  sources: SourceDef[];
+  vars: { key: string; value: string }[];
+  reference?: ProjectReference;
+};
+
+export type ModelConfig = {
+  materialized: string;
+  uniqueKey: string | null;
+  tags: string[];
+  schema: string | null;
+  alias: string | null;
+  incrementalStrategy: string | null;
+  extras: { key: string; value: string }[];
+};
+
+export type CompileResult = {
+  sql: string;
+  warnings: string[];
+  config: ModelConfig;
+  refs: string[];
+  sources: { source: string; table: string }[];
+  packages: { package: string; model: string }[];
+  relation: string;
+  sawIncremental: boolean;
+};
+
+type Val =
+  | { t: "str"; v: string }
+  | { t: "num"; v: number }
+  | { t: "bool"; v: boolean }
+  | { t: "null" }
+  | { t: "list"; v: Val[] }
+  | { t: "sql"; v: string };
+
+type Tok = {
+  kind: "text" | "expr" | "stmt";
+  text: string;
+  trimL: boolean;
+  trimR: boolean;
+};
+
+type LoopInfo = { first: boolean; last: boolean; index: number; index0: number };
+
+type Scope = Record<string, Val>;
+
+type Ctx = {
+  settings: CompileSettings;
+  vars: Record<string, string>;
+  models: Map<string, ModelConfig>;
+  sources: SourceDef[];
+  current: string;
+  scope: Scope;
+  loop: LoopInfo | null;
+  config: ModelConfig;
+  warnings: string[];
+  refs: Set<string>;
+  sourceRefs: { source: string; table: string }[];
+  packageRefs: { package: string; model: string }[];
+  projectName: string;
+};
+
+const EMPTY_CONFIG = (): ModelConfig => ({
+  materialized: "view",
+  uniqueKey: null,
+  tags: [],
+  schema: null,
+  alias: null,
+  incrementalStrategy: null,
+  extras: [],
+});
+
+function findCloser(s: string, i: number, close: string): number {
+  let quote: "'" | '"' | null = null;
+  for (let j = i; j < s.length; j++) {
+    const c = s[j];
+    if (quote) {
+      if (c === "\\") {
+        j++;
+        continue;
+      }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (s.startsWith(close, j)) return j;
+  }
+  return -1;
+}
+
+function applyTrim(toks: Tok[]): Tok[] {
+  const out = toks.map((t) => ({ ...t }));
+  for (let i = 0; i < out.length; i++) {
+    const t = out[i];
+    if (t.trimL && out[i - 1]?.kind === "text") {
+      out[i - 1] = { ...out[i - 1], text: out[i - 1].text.replace(/\s+$/, "") };
+    }
+    if (t.trimR && out[i + 1]?.kind === "text") {
+      out[i + 1] = { ...out[i + 1], text: out[i + 1].text.replace(/^\s+/, "") };
+    }
+  }
+  return out;
+}
+
+export function lex(src: string): Tok[] {
+  const out: Tok[] = [];
+  let i = 0;
+  let buf = "";
+  const flush = () => {
+    if (buf.length) {
+      out.push({ kind: "text", text: buf, trimL: false, trimR: false });
+      buf = "";
+    }
+  };
+  while (i < src.length) {
+    if (src.startsWith("{#", i)) {
+      flush();
+      const end = src.indexOf("#}", i + 2);
+      if (end < 0) {
+        buf += src.slice(i);
+        break;
+      }
+      i = end + 2;
+      continue;
+    }
+    if (src.startsWith("{%", i) || src.startsWith("{{", i)) {
+      const isStmt = src.startsWith("{%", i);
+      const close = isStmt ? "%}" : "}}";
+      flush();
+      let j = i + 2;
+      let trimL = false;
+      if (src[j] === "-") {
+        trimL = true;
+        j++;
+      }
+      const end = findCloser(src, j, close);
+      if (end < 0) {
+        buf += src.slice(i);
+        break;
+      }
+      let innerEnd = end;
+      let trimR = false;
+      if (innerEnd > j && src[innerEnd - 1] === "-") {
+        trimR = true;
+        innerEnd--;
+      }
+      const text = src.slice(j, innerEnd).trim();
+      if (isStmt && /^raw\b/i.test(text)) {
+        const restFrom = end + close.length;
+        const rest = src.slice(restFrom);
+        const m = rest.match(/\{%-?\s*endraw\s*-?%\}/i);
+        if (!m || m.index == null) {
+          out.push({ kind: "text", text: rest, trimL, trimR: false });
+          break;
+        }
+        let raw = rest.slice(0, m.index);
+        const endTag = m[0];
+        const endTrimL = /\{%-/.test(endTag);
+        const endTrimR = /-%\}/.test(endTag);
+        if (trimR) raw = raw.replace(/^\s+/, "");
+        if (endTrimL) raw = raw.replace(/\s+$/, "");
+        out.push({ kind: "text", text: raw, trimL, trimR: endTrimR });
+        i = restFrom + m.index + endTag.length;
+        continue;
+      }
+      out.push({ kind: isStmt ? "stmt" : "expr", text, trimL, trimR });
+      i = end + close.length;
+      continue;
+    }
+    buf += src[i];
+    i++;
+  }
+  flush();
+  return applyTrim(out);
+}
+
+function firstWord(s: string): string {
+  const m = /^\s*([A-Za-z_]\w*)/.exec(s);
+  return m ? m[1].toLowerCase() : "";
+}
+
+function quoteIdent(dialect: Dialect, ident: string): string {
+  if (dialect === "snowflake") return ident.replace(/"/g, "").toUpperCase();
+  if (dialect === "databricks") return "`" + ident.replace(/`/g, "``") + "`";
+  if (dialect === "bigquery") return "`" + ident.replace(/`/g, "") + "`";
+  return '"' + ident.replace(/"/g, '""') + '"';
+}
+
+export function renderRelation(
+  dialect: Dialect,
+  database: string,
+  schema: string,
+  name: string,
+): string {
+  if (dialect === "bigquery") {
+    return "`" + [database, schema, name].join(".").replace(/`/g, "") + "`";
+  }
+  if (dialect === "snowflake") {
+    return [database, schema, name].map((p) => p.toUpperCase()).join(".");
+  }
+  return [database, schema, name].map((p) => quoteIdent(dialect, p)).join(".");
+}
+
+function relationFor(ctx: Ctx, database: string, schema: string, name: string): string {
+  return renderRelation(ctx.settings.dialect, database, schema, name);
+}
+
+function currentRelation(ctx: Ctx): string {
+  const schema = ctx.config.schema || ctx.settings.schema;
+  const name = ctx.config.alias || ctx.current;
+  return relationFor(ctx, ctx.settings.database, schema, name);
+}
+
+function stringify(v: Val): string {
+  switch (v.t) {
+    case "str":
+      return v.v;
+    case "num":
+      return String(v.v);
+    case "bool":
+      return v.v ? "true" : "false";
+    case "null":
+      return "";
+    case "sql":
+      return v.v;
+    case "list":
+      return v.v.map(stringify).join(", ");
+  }
+}
+
+function truthy(v: Val): boolean {
+  switch (v.t) {
+    case "bool":
+      return v.v;
+    case "null":
+      return false;
+    case "num":
+      return v.v !== 0;
+    case "str":
+    case "sql":
+      return v.v.length > 0;
+    case "list":
+      return v.v.length > 0;
+  }
+}
+
+function valText(v: Val): string {
+  if (v.t === "str" || v.t === "sql") return v.v;
+  if (v.t === "num") return String(v.v);
+  if (v.t === "bool") return v.v ? "true" : "false";
+  if (v.t === "null") return "";
+  return v.v.map(valText).join(", ");
+}
+
+class ParseError extends Error {}
+
+class Parser {
+  i = 0;
+  private s: string;
+  private ctx: Ctx;
+  constructor(s: string, ctx: Ctx) {
+    this.s = s;
+    this.ctx = ctx;
+  }
+
+  peek(): string {
+    return this.s[this.i] ?? "";
+  }
+
+  skip() {
+    while (this.i < this.s.length && /\s/.test(this.s[this.i])) this.i++;
+  }
+
+  remaining(): string {
+    return this.s.slice(this.i);
+  }
+
+  parseIdent(): string {
+    this.skip();
+    const m = /^[A-Za-z_]\w*/.exec(this.s.slice(this.i));
+    if (!m) throw new ParseError("expected name");
+    this.i += m[0].length;
+    return m[0];
+  }
+
+  eatWord(word: string): boolean {
+    this.skip();
+    if (!this.s.slice(this.i).toLowerCase().startsWith(word)) return false;
+    const next = this.s[this.i + word.length] ?? "";
+    if (/[A-Za-z0-9_]/.test(next)) return false;
+    this.i += word.length;
+    return true;
+  }
+
+  parseString(): string {
+    const q = this.peek();
+    this.i++;
+    let out = "";
+    while (this.i < this.s.length) {
+      const c = this.s[this.i];
+      if (c === "\\") {
+        const n = this.s[this.i + 1] ?? "";
+        out += n;
+        this.i += 2;
+        continue;
+      }
+      if (c === q) {
+        this.i++;
+        return out;
+      }
+      out += c;
+      this.i++;
+    }
+    throw new ParseError("unterminated string");
+  }
+
+  parseNumber(): number {
+    const m = /^\d+(\.\d+)?/.exec(this.s.slice(this.i));
+    if (!m) throw new ParseError("expected number");
+    this.i += m[0].length;
+    return Number(m[0]);
+  }
+
+  parseList(): Val {
+    this.i++;
+    const items: Val[] = [];
+    this.skip();
+    if (this.peek() === "]") {
+      this.i++;
+      return { t: "list", v: items };
+    }
+    while (true) {
+      items.push(this.parseOr());
+      this.skip();
+      if (this.peek() === ",") {
+        this.i++;
+        this.skip();
+        if (this.peek() === "]") {
+          this.i++;
+          break;
+        }
+        continue;
+      }
+      if (this.peek() === "]") {
+        this.i++;
+        break;
+      }
+      throw new ParseError("expected ]");
+    }
+    return { t: "list", v: items };
+  }
+
+  parseArgs(): { pos: Val[]; named: Record<string, Val> } {
+    this.skip();
+    if (this.peek() !== "(") throw new ParseError("expected (");
+    this.i++;
+    const pos: Val[] = [];
+    const named: Record<string, Val> = {};
+    this.skip();
+    if (this.peek() === ")") {
+      this.i++;
+      return { pos, named };
+    }
+    while (true) {
+      this.skip();
+      const save = this.i;
+      let namedKey: string | null = null;
+      if (/[A-Za-z_]/.test(this.peek())) {
+        try {
+          const ident = this.parseIdent();
+          this.skip();
+          if (this.peek() === "=" && this.s[this.i + 1] !== "=") {
+            this.i++;
+            namedKey = ident;
+          } else {
+            this.i = save;
+          }
+        } catch {
+          this.i = save;
+        }
+      }
+      const val = this.parseOr();
+      if (namedKey) named[namedKey] = val;
+      else pos.push(val);
+      this.skip();
+      if (this.peek() === ",") {
+        this.i++;
+        continue;
+      }
+      if (this.peek() === ")") {
+        this.i++;
+        break;
+      }
+      throw new ParseError("expected , or )");
+    }
+    return { pos, named };
+  }
+
+  parsePrimary(): Val {
+    this.skip();
+    const c = this.peek();
+    if (c === "(") {
+      this.i++;
+      const v = this.parseOr();
+      this.skip();
+      if (this.peek() !== ")") throw new ParseError("expected )");
+      this.i++;
+      return this.parseFilters(v);
+    }
+    if (c === "[") return this.parseFilters(this.parseList());
+    if (c === "'" || c === '"') return this.parseFilters({ t: "str", v: this.parseString() });
+    if (/[0-9]/.test(c)) return this.parseFilters({ t: "num", v: this.parseNumber() });
+    if (/[A-Za-z_]/.test(c)) {
+      const parts = [this.parseIdent()];
+      while (true) {
+        this.skip();
+        if (this.peek() !== ".") break;
+        const next = this.s[this.i + 1] ?? "";
+        if (!/[A-Za-z_]/.test(next)) break;
+        this.i++;
+        parts.push(this.parseIdent());
+      }
+      this.skip();
+      if (this.peek() === "(") {
+        const args = this.parseArgs();
+        return this.parseFilters(callFn(parts.join("."), args, this.ctx));
+      }
+      return this.parseFilters(resolvePath(parts, this.ctx));
+    }
+    throw new ParseError(`unexpected '${c || "end"}'`);
+  }
+
+  parseFilters(v: Val): Val {
+    while (true) {
+      this.skip();
+      if (this.peek() !== "|") break;
+      this.i++;
+      this.skip();
+      const name = this.parseIdent().toLowerCase();
+      this.skip();
+      let args: Val[] = [];
+      if (this.peek() === "(") {
+        args = this.parseArgs().pos;
+      }
+      v = applyFilter(name, v, args);
+    }
+    return v;
+  }
+
+  parseUnary(): Val {
+    this.skip();
+    if (this.peek() === "-") {
+      this.i++;
+      const v = this.parseUnary();
+      if (v.t === "num") return { t: "num", v: -v.v };
+      return { t: "sql", v: "-" + stringify(v) };
+    }
+    if (this.eatWord("not")) {
+      return { t: "bool", v: !truthy(this.parseUnary()) };
+    }
+    return this.parsePrimary();
+  }
+
+  parseProd(): Val {
+    let left = this.parseUnary();
+    while (true) {
+      this.skip();
+      if (this.peek() === "*" || this.peek() === "/") {
+        const op = this.peek();
+        this.i++;
+        const right = this.parseUnary();
+        if (left.t === "num" && right.t === "num") {
+          left = { t: "num", v: op === "*" ? left.v * right.v : left.v / right.v };
+        } else {
+          left = { t: "sql", v: `${stringify(left)} ${op} ${stringify(right)}` };
+        }
+      } else break;
+    }
+    return left;
+  }
+
+  parseSum(): Val {
+    let left = this.parseProd();
+    while (true) {
+      this.skip();
+      const c = this.peek();
+      if ((c === "+" || c === "-") && this.s[this.i + 1] !== "=") {
+        this.i++;
+        const right = this.parseProd();
+        if (left.t === "num" && right.t === "num") {
+          left = { t: "num", v: c === "+" ? left.v + right.v : left.v - right.v };
+        } else {
+          left = { t: "sql", v: `${stringify(left)} ${c} ${stringify(right)}` };
+        }
+      } else break;
+    }
+    return left;
+  }
+
+  parseConcat(): Val {
+    let left = this.parseSum();
+    while (true) {
+      this.skip();
+      if (this.peek() === "~") {
+        this.i++;
+        const right = this.parseSum();
+        left = { t: "str", v: stringify(left) + stringify(right) };
+      } else break;
+    }
+    return left;
+  }
+
+  parseComparison(): Val {
+    const left = this.parseConcat();
+    this.skip();
+    const notIn = this.eatWord("not");
+    if (notIn) {
+      if (!this.eatWord("in")) throw new ParseError("expected in");
+      const right = this.parseConcat();
+      return { t: "bool", v: !includes(left, right) };
+    }
+    if (this.eatWord("in")) {
+      const right = this.parseConcat();
+      return { t: "bool", v: includes(left, right) };
+    }
+    const ops = ["==", "!=", ">=", "<=", ">", "<"] as const;
+    this.skip();
+    const op = ops.find((o) => this.s.startsWith(o, this.i));
+    if (!op) return left;
+    this.i += op.length;
+    const right = this.parseConcat();
+    return { t: "bool", v: compare(left, right, op) };
+  }
+
+  parseAnd(): Val {
+    let left = this.parseComparison();
+    while (this.eatWord("and")) {
+      const right = this.parseComparison();
+      left = { t: "bool", v: truthy(left) && truthy(right) };
+    }
+    return left;
+  }
+
+  parseOr(): Val {
+    let left = this.parseAnd();
+    while (this.eatWord("or")) {
+      const right = this.parseAnd();
+      left = { t: "bool", v: truthy(left) || truthy(right) };
+    }
+    return left;
+  }
+}
+
+function includes(left: Val, right: Val): boolean {
+  if (right.t !== "list") return false;
+  const needle = canonical(left);
+  return right.v.some((item) => canonical(item) === needle);
+}
+
+function canonical(v: Val): string {
+  if (v.t === "bool") return v.v ? "true" : "false";
+  if (v.t === "null") return "null";
+  if (v.t === "num") return `n:${v.v}`;
+  if (v.t === "list") return `l:${v.v.map(canonical).join("|")}`;
+  return `s:${v.t === "str" ? v.v : v.v}`;
+}
+
+function compare(left: Val, right: Val, op: "==" | "!=" | ">" | "<" | ">=" | "<="): boolean {
+  if (left.t === "num" && right.t === "num") {
+    if (op === "==") return left.v === right.v;
+    if (op === "!=") return left.v !== right.v;
+    if (op === ">") return left.v > right.v;
+    if (op === "<") return left.v < right.v;
+    if (op === ">=") return left.v >= right.v;
+    return left.v <= right.v;
+  }
+  const eq = canonical(left) === canonical(right);
+  if (op === "==") return eq;
+  if (op === "!=") return !eq;
+  const ls = stringify(left);
+  const rs = stringify(right);
+  if (op === ">") return ls > rs;
+  if (op === "<") return ls < rs;
+  if (op === ">=") return ls >= rs;
+  return ls <= rs;
+}
+
+function applyFilter(name: string, v: Val, args: Val[]): Val {
+  if (name === "upper") return { t: "str", v: stringify(v).toUpperCase() };
+  if (name === "lower") return { t: "str", v: stringify(v).toLowerCase() };
+  if (name === "trim") return { t: "str", v: stringify(v).trim() };
+  if (name === "default") {
+    const empty = v.t === "null" || (v.t === "str" && v.v === "") || (v.t === "sql" && v.v === "");
+    return empty ? (args[0] ?? v) : v;
+  }
+  if (name === "length") {
+    if (v.t === "list") return { t: "num", v: v.v.length };
+    return { t: "num", v: stringify(v).length };
+  }
+  return v;
+}
+
+function applyConfig(ctx: Ctx, named: Record<string, Val>) {
+  for (const [key, val] of Object.entries(named)) {
+    if (key === "materialized") ctx.config.materialized = valText(val) || "view";
+    else if (key === "unique_key") ctx.config.uniqueKey = valText(val) || null;
+    else if (key === "tags") {
+      ctx.config.tags = val.t === "list" ? val.v.map(valText).filter(Boolean) : valText(val) ? [valText(val)] : [];
+    } else if (key === "schema") ctx.config.schema = valText(val) || null;
+    else if (key === "alias") ctx.config.alias = valText(val) || null;
+    else if (key === "incremental_strategy") ctx.config.incrementalStrategy = valText(val) || null;
+    else ctx.config.extras.push({ key, value: valText(val) });
+  }
+}
+
+function surrogate(cols: string[], dialect: Dialect): string {
+  const castType =
+    dialect === "snowflake" ? "varchar" : dialect === "postgres" ? "text" : "string";
+  const casts = cols.map((c) => `cast(${c} as ${castType})`);
+  if (dialect === "databricks") return `md5(concat_ws('-', ${casts.join(", ")}))`;
+  if (dialect === "bigquery") return `to_hex(md5(concat(${casts.join(", ")})))`;
+  return `md5(${casts.join(" || '-' || ")})`;
+}
+
+function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
+  const fn = name.toLowerCase();
+  if (fn === "config") {
+    applyConfig(ctx, args.named);
+    return { t: "sql", v: "" };
+  }
+  if (fn === "ref") {
+    const first = valText(args.pos[0] ?? { t: "str", v: "" });
+    const second = args.pos.length >= 2 ? valText(args.pos[1]) : "";
+    const pkg = second ? first : "";
+    const model = second || first;
+    if (!model) throw new ParseError("ref() needs a model name");
+    const local = !pkg || pkg === ctx.projectName;
+    if (!local) {
+      ctx.packageRefs.push({ package: pkg, model });
+      ctx.warnings.push(`ref('${pkg}', '${model}') points at another dbt project, so that model is not loaded here.`);
+      return { t: "sql", v: renderExternal(ctx.settings.dialect, pkg, model) };
+    }
+    ctx.refs.add(model);
+    const known = ctx.models.get(model);
+    if (!known) ctx.warnings.push(`ref('${model}') is not in this project.`);
+    const schema = known?.schema || ctx.settings.schema;
+    const ident = known?.alias || model;
+    return { t: "sql", v: relationFor(ctx, ctx.settings.database, schema, ident) };
+  }
+  if (fn === "source") {
+    const source = valText(args.pos[0] ?? { t: "str", v: "" });
+    const table = valText(args.pos[1] ?? { t: "str", v: "" });
+    if (!source || !table) throw new ParseError("source() needs a source and a table");
+    ctx.sourceRefs.push({ source, table });
+    const found = ctx.sources.find((s) => s.source === source && s.table === table);
+    if (!found) ctx.warnings.push(`source('${source}', '${table}') is not declared.`);
+    const database = found?.database || ctx.settings.database;
+    const schema = found?.schema || source;
+    const ident = found?.identifier || found?.table || table;
+    return { t: "sql", v: relationFor(ctx, database, schema, ident) };
+  }
+  if (fn === "var") {
+    const key = valText(args.pos[0] ?? { t: "str", v: "" });
+    if (!key) throw new ParseError("var() needs a name");
+    if (key in ctx.vars) return { t: "str", v: ctx.vars[key] };
+    if (args.pos[1]) return args.pos[1];
+    ctx.warnings.push(`var('${key}') is unset and has no default.`);
+    return { t: "str", v: "" };
+  }
+  if (fn === "is_incremental") return { t: "bool", v: ctx.settings.incremental };
+  if (fn === "dbt_utils.generate_surrogate_key" || fn === "dbt_utils.surrogate_key") {
+    const list = args.pos[0];
+    if (!list || list.t !== "list") throw new ParseError("surrogate_key expects a list");
+    const cols = list.v.map((item) => stringify(item)).filter(Boolean);
+    if (!cols.length) throw new ParseError("surrogate_key list is empty");
+    return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
+  }
+  if (fn === "this") return { t: "sql", v: currentRelation(ctx) };
+  throw new ParseError(`unsupported ${name}()`);
+}
+
+function resolvePath(parts: string[], ctx: Ctx): Val {
+  if (parts.length === 1) {
+    const n = parts[0];
+    if (n === "true" || n === "True") return { t: "bool", v: true };
+    if (n === "false" || n === "False") return { t: "bool", v: false };
+    if (n === "none" || n === "None" || n === "null" || n === "Null") return { t: "null" };
+    if (n === "this") return { t: "sql", v: currentRelation(ctx) };
+    if (n in ctx.scope) return ctx.scope[n];
+    if (n === "target") return { t: "str", v: ctx.settings.targetName };
+    throw new ParseError(`unknown name '${n}'`);
+  }
+  if (parts[0] === "target") {
+    const field = parts[1];
+    if (field === "name") return { t: "str", v: ctx.settings.targetName };
+    if (field === "schema") return { t: "str", v: ctx.config.schema || ctx.settings.schema };
+    if (field === "database" || field === "catalog") return { t: "str", v: ctx.settings.database };
+    throw new ParseError(`unknown target.${field}`);
+  }
+  if (parts[0] === "loop") {
+    if (!ctx.loop) throw new ParseError("loop used outside for");
+    const field = parts[1];
+    if (field === "first") return { t: "bool", v: ctx.loop.first };
+    if (field === "last") return { t: "bool", v: ctx.loop.last };
+    if (field === "index") return { t: "num", v: ctx.loop.index };
+    if (field === "index0") return { t: "num", v: ctx.loop.index0 };
+    throw new ParseError(`unknown loop.${field}`);
+  }
+  if (parts[0] in ctx.scope) throw new ParseError(`cannot read ${parts.join(".")}`);
+  throw new ParseError(`unknown name '${parts.join(".")}'`);
+}
+
+function evalExpr(expr: string, ctx: Ctx): Val {
+  const p = new Parser(expr, ctx);
+  const v = p.parseOr();
+  p.skip();
+  if (p.remaining().trim()) throw new ParseError(`leftover '${p.remaining().trim().slice(0, 24)}'`);
+  return v;
+}
+
+function evalSafe(expr: string, ctx: Ctx): Val {
+  try {
+    return evalExpr(expr, ctx);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "parse error";
+    ctx.warnings.push(`Could not compile {{ ${expr.trim()} }}: ${msg}.`);
+    return { t: "sql", v: `/* unresolved: ${expr.trim().replace(/\*\//g, "")} */` };
+  }
+}
+
+type St = { buf: { out: string }; i: number };
+
+function captureUntil(st: St, toks: Tok[], stop: Set<string>): Tok[] {
+  const start = st.i;
+  let depth = 0;
+  while (st.i < toks.length) {
+    const tok = toks[st.i];
+    if (tok.kind === "stmt") {
+      const w = firstWord(tok.text);
+      if (depth === 0 && stop.has(w)) return toks.slice(start, st.i);
+      if (w === "if" || w === "for") depth++;
+      else if (w === "endif" || w === "endfor") depth = Math.max(0, depth - 1);
+      else if (w === "set" && !tok.text.includes("=")) depth++;
+      else if (w === "endset") depth = Math.max(0, depth - 1);
+    }
+    st.i++;
+  }
+  return toks.slice(start);
+}
+
+function renderUntil(st: St, toks: Tok[], ctx: Ctx, stop: Set<string>): string {
+  while (st.i < toks.length) {
+    const tok = toks[st.i];
+    if (tok.kind === "stmt") {
+      const w = firstWord(tok.text);
+      if (stop.has(w)) return w;
+      if (w === "if") {
+        handleIf(st, toks, ctx);
+        continue;
+      }
+      if (w === "for") {
+        handleFor(st, toks, ctx);
+        continue;
+      }
+      if (w === "set") {
+        handleSet(st, toks, ctx);
+        continue;
+      }
+      if (w === "elif" || w === "else" || w === "endif" || w === "endfor" || w === "endset") {
+        st.i++;
+        continue;
+      }
+      ctx.warnings.push(`Unsupported tag {% ${w} %}.`);
+      st.i++;
+      continue;
+    }
+    if (tok.kind === "text") {
+      st.i++;
+      st.buf.out += tok.text;
+      continue;
+    }
+    st.i++;
+    st.buf.out += stringify(evalSafe(tok.text, ctx));
+  }
+  return "eof";
+}
+
+function handleIf(st: St, toks: Tok[], ctx: Ctx) {
+  const tok = toks[st.i];
+  st.i++;
+  const condSrc = tok.text.replace(/^if\b/i, "").trim();
+  let taken = truthy(evalSafe(condSrc, ctx));
+  const stops = new Set(["elif", "else", "endif"]);
+  if (taken) renderUntil(st, toks, ctx, stops);
+  else captureUntil(st, toks, stops);
+  while (st.i < toks.length) {
+    const next = toks[st.i];
+    const w = firstWord(next.text);
+    if (w === "elif") {
+      st.i++;
+      const elifCond = next.text.replace(/^elif\b/i, "").trim();
+      const ok = !taken && truthy(evalSafe(elifCond, ctx));
+      if (ok) {
+        taken = true;
+        renderUntil(st, toks, ctx, stops);
+      } else captureUntil(st, toks, stops);
+      continue;
+    }
+    if (w === "else") {
+      st.i++;
+      if (!taken) {
+        taken = true;
+        renderUntil(st, toks, ctx, new Set(["endif"]));
+      } else captureUntil(st, toks, new Set(["endif"]));
+      continue;
+    }
+    if (w === "endif") {
+      st.i++;
+      return;
+    }
+    return;
+  }
+}
+
+function splitForIf(expr: string): { list: string; filter: string | null } {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (quote) {
+      if (c === "\\") {
+        i++;
+        continue;
+      }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === "(" || c === "[") depth++;
+    else if (c === ")" || c === "]") depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      const m = /^\s+if\s+/i.exec(expr.slice(i));
+      if (m) {
+        return { list: expr.slice(0, i).trim(), filter: expr.slice(i + m[0].length).trim() };
+      }
+    }
+  }
+  return { list: expr.trim(), filter: null };
+}
+
+function handleFor(st: St, toks: Tok[], ctx: Ctx) {
+  const tok = toks[st.i];
+  st.i++;
+  const m = /^for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+)$/i.exec(tok.text);
+  if (!m) {
+    ctx.warnings.push("Could not read {% for %}.");
+    return;
+  }
+  const itemName = m[1];
+  const { list, filter } = splitForIf(m[2]);
+  const listVal = evalSafe(list, ctx);
+  const body = captureUntil(st, toks, new Set(["endfor"]));
+  if (st.i < toks.length && firstWord(toks[st.i].text) === "endfor") st.i++;
+  if (listVal.t !== "list") {
+    ctx.warnings.push(`for ${itemName} expected a list.`);
+    return;
+  }
+  const items = listVal.v.filter((item) => {
+    if (!filter) return true;
+    const child: Ctx = { ...ctx, scope: { ...ctx.scope, [itemName]: item }, loop: null };
+    return truthy(evalSafe(filter, child));
+  });
+  items.forEach((item, idx) => {
+    const child: Ctx = {
+      ...ctx,
+      scope: { ...ctx.scope, [itemName]: item },
+      loop: { first: idx === 0, last: idx === items.length - 1, index: idx + 1, index0: idx },
+    };
+    renderUntil({ buf: st.buf, i: 0 }, body, child, new Set());
+  });
+}
+
+function eqOutsideStrings(s: string): number {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") {
+        i++;
+        continue;
+      }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === "=" && s[i + 1] !== "=" && s[i - 1] !== "=" && s[i - 1] !== "!" && s[i - 1] !== "<" && s[i - 1] !== ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function handleSet(st: St, toks: Tok[], ctx: Ctx) {
+  const tok = toks[st.i];
+  st.i++;
+  const rest = tok.text.replace(/^set\s+/i, "").trim();
+  const eq = eqOutsideStrings(rest);
+  if (eq >= 0) {
+    const name = rest.slice(0, eq).trim();
+    const expr = rest.slice(eq + 1).trim();
+    if (!/^[A-Za-z_]\w*$/.test(name)) {
+      ctx.warnings.push(`Could not assign {% set ${rest} %}.`);
+      return;
+    }
+    ctx.scope[name] = evalSafe(expr, ctx);
+    return;
+  }
+  const name = rest.split(/\s+/)[0] ?? "";
+  const body = captureUntil(st, toks, new Set(["endset"]));
+  if (st.i < toks.length && firstWord(toks[st.i].text) === "endset") st.i++;
+  const buf = { out: "" };
+  renderUntil({ buf, i: 0 }, body, ctx, new Set());
+  if (/^[A-Za-z_]\w*$/.test(name)) ctx.scope[name] = { t: "str", v: buf.out };
+}
+
+function tidy(sql: string): string {
+  return sql
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function renderExternal(dialect: Dialect, pkg: string, model: string): string {
+  if (dialect === "snowflake") return `${pkg}.${model}`.toUpperCase();
+  if (dialect === "bigquery") return `\`${pkg}.${model}\``;
+  if (dialect === "databricks") return `\`${pkg}\`.\`${model}\``;
+  return `"${pkg}"."${model}"`;
+}
+
+export function scanDependencies(sql: string): {
+  refs: string[];
+  packages: { package: string; model: string }[];
+  sources: { source: string; table: string }[];
+} {
+  const cleaned = sql.replace(/\{#[\s\S]*?#\}/g, " ");
+  const refs = new Set<string>();
+  const packages: { package: string; model: string }[] = [];
+  const seenPkg = new Set<string>();
+  const sources: { source: string; table: string }[] = [];
+  const seen = new Set<string>();
+  for (const match of cleaned.matchAll(/\bref\s*\(\s*['"]([\w]+)['"](?:\s*,\s*['"]([\w]+)['"])?/gi)) {
+    if (match[2]) {
+      const key = `${match[1]}.${match[2]}`;
+      if (seenPkg.has(key)) continue;
+      seenPkg.add(key);
+      packages.push({ package: match[1], model: match[2] });
+    } else {
+      refs.add(match[1]);
+    }
+  }
+  for (const match of cleaned.matchAll(/\bsource\s*\(\s*['"]([\w]+)['"]\s*,\s*['"]([\w]+)['"]/gi)) {
+    const key = `${match[1]}.${match[2]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sources.push({ source: match[1], table: match[2] });
+  }
+  return { refs: [...refs], packages, sources };
+}
+
+export function sawIncremental(sql: string): boolean {
+  return /\bis_incremental\s*\(\s*\)/.test(sql);
+}
+
+export function extractConfig(sql: string, settings: CompileSettings): ModelConfig {
+  const ctx = makeCtx("__config__", { name: "", models: [], sources: [], vars: [] }, settings, new Map());
+  for (const tok of lex(sql)) {
+    if (tok.kind === "expr" && /^\s*config\s*\(/i.test(tok.text)) evalSafe(tok.text, ctx);
+  }
+  return ctx.config;
+}
+
+function makeCtx(current: string, project: Project, settings: CompileSettings, models: Map<string, ModelConfig>): Ctx {
+  const vars: Record<string, string> = {};
+  for (const row of project.vars) {
+    if (row.key.trim()) vars[row.key.trim()] = row.value;
+  }
+  return {
+    settings,
+    vars,
+    models,
+    sources: project.sources,
+    current,
+    scope: {},
+    loop: null,
+    config: EMPTY_CONFIG(),
+    warnings: [],
+    refs: new Set(),
+    sourceRefs: [],
+    packageRefs: [],
+    projectName: project.name,
+  };
+}
+
+export function compileModel(modelName: string, project: Project, settings: CompileSettings): CompileResult {
+  const model = project.models.find((m) => m.name === modelName);
+  const sql = model?.sql ?? "";
+  const models = new Map<string, ModelConfig>();
+  for (const item of project.models) {
+    models.set(item.name, extractConfig(item.sql, settings));
+  }
+  const ctx = makeCtx(modelName, project, settings, models);
+  ctx.config = models.get(modelName) ?? EMPTY_CONFIG();
+  const toks = lex(sql);
+  const buf = { out: "" };
+  renderUntil({ buf, i: 0 }, toks, ctx, new Set());
+  const scanned = scanDependencies(sql);
+  for (const ref of scanned.refs) ctx.refs.add(ref);
+  for (const ext of scanned.packages) {
+    if (!ext.package || ext.package === project.name) ctx.refs.add(ext.model);
+    else if (!ctx.packageRefs.some((item) => item.package === ext.package && item.model === ext.model)) {
+      ctx.packageRefs.push(ext);
+    }
+  }
+  for (const source of scanned.sources) {
+    if (!ctx.sourceRefs.some((s) => s.source === source.source && s.table === source.table)) {
+      ctx.sourceRefs.push(source);
+    }
+  }
+  const warnings = [...new Set(ctx.warnings)];
+  return {
+    sql: tidy(buf.out),
+    warnings,
+    config: ctx.config,
+    refs: [...ctx.refs],
+    sources: ctx.sourceRefs,
+    packages: ctx.packageRefs,
+    relation: currentRelation(ctx),
+    sawIncremental: sawIncremental(sql),
+  };
+}
+
+export function inferLayer(name: string): "staging" | "intermediate" | "mart" | "other" {
+  if (/^stg_/.test(name)) return "staging";
+  if (/^int_/.test(name)) return "intermediate";
+  if (/^(fct_|dim_|mart_|rpt_|agg_)/.test(name)) return "mart";
+  return "other";
+}
+
+export const LAYER_LABEL: Record<ReturnType<typeof inferLayer>, string> = {
+  staging: "Staging",
+  intermediate: "Intermediate",
+  mart: "Mart",
+  other: "Model",
+};
