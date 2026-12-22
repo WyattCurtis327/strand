@@ -308,6 +308,7 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       sql: file.text,
       description: doc?.description ?? "",
       columns: doc?.columns?.length ? doc.columns : undefined,
+      folder: modelFolder(relative(file.path, root), docPaths),
     });
   }
 
@@ -332,6 +333,19 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
     schema: spec.schema || "analytics",
     issues,
   };
+}
+
+function modelFolder(rel: string, roots: string[]): string {
+  const dir = rel.replace(/\\/g, "/").split("/").slice(0, -1).join("/");
+  const prefixes = roots
+    .map((root) => root.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const prefix of prefixes) {
+    if (dir === prefix) return "";
+    if (dir.startsWith(`${prefix}/`)) return dir.slice(prefix.length + 1);
+  }
+  return dir;
 }
 
 function rawUrl(locator: GithubLocator, sha: string, path: string): string {

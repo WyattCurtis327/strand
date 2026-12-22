@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { inferLayer, LAYER_LABEL, type SourceDef } from "@/lib/dbt/compile";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { inferLayer, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx, FieldLabel } from "./ui";
@@ -77,7 +77,7 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
       className={cx(
         "z-20 min-h-0 flex-col border-border bg-surface",
         open ? "fixed inset-0 flex" : "hidden",
-        "md:static md:flex md:w-72 md:shrink-0 md:border-r",
+        "md:static md:flex md:w-96 md:shrink-0 md:border-r",
       )}
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 md:py-4">
@@ -188,27 +188,7 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
           />
         </label>
         <p className="mt-4 px-1 text-sm text-subtle">Models</p>
-        <ul className="mt-1">
-          {models.map((model) => {
-            const active = model.name === selected;
-            return (
-              <li key={model.name}>
-                <button
-                  type="button"
-                  onClick={() => choose(model.name)}
-                  className={cx(
-                    "flex min-h-11 w-full items-center justify-between gap-2 rounded-sm px-2 text-left",
-                    active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
-                  )}
-                >
-                  <span className="truncate font-mono text-sm">{model.name}</span>
-                  <span className="shrink-0 text-sm text-subtle">{LAYER_LABEL[inferLayer(model.name)]}</span>
-                </button>
-              </li>
-            );
-          })}
-          {models.length === 0 ? <li className="px-2 py-3 text-sm text-subtle">No models match.</li> : null}
-        </ul>
+        <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
 
         <form
           className="mt-3 flex gap-2 px-1"
@@ -376,5 +356,167 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
         </Button>
       </div>
     </aside>
+  );
+}
+
+type FolderNode = {
+  name: string;
+  path: string;
+  folders: FolderNode[];
+  models: ModelDef[];
+};
+
+function buildModelTree(models: ModelDef[]): FolderNode {
+  const root: FolderNode = { name: "", path: "", folders: [], models: [] };
+  for (const model of models) {
+    const parts = (model.folder ?? "").split("/").filter(Boolean);
+    let node = root;
+    let path = "";
+    for (const part of parts) {
+      path = path ? `${path}/${part}` : part;
+      let child = node.folders.find((folder) => folder.name === part);
+      if (!child) {
+        child = { name: part, path, folders: [], models: [] };
+        node.folders.push(child);
+      }
+      node = child;
+    }
+    node.models.push(model);
+  }
+  const sort = (node: FolderNode) => {
+    node.folders.sort((a, b) => a.name.localeCompare(b.name));
+    node.models.sort((a, b) => a.name.localeCompare(b.name));
+    node.folders.forEach(sort);
+  };
+  sort(root);
+  return root;
+}
+
+function modelCount(node: FolderNode): number {
+  return node.models.length + node.folders.reduce((sum, folder) => sum + modelCount(folder), 0);
+}
+
+function ancestorPaths(folder: string): string[] {
+  const parts = folder.split("/").filter(Boolean);
+  const paths: string[] = [];
+  for (let i = 0; i < parts.length; i++) paths.push(parts.slice(0, i + 1).join("/"));
+  return paths;
+}
+
+function ModelTree({
+  models,
+  selected,
+  filtering,
+  onChoose,
+}: {
+  models: ModelDef[];
+  selected: string;
+  filtering: boolean;
+  onChoose: (name: string) => void;
+}) {
+  const tree = useMemo(() => buildModelTree(models), [models]);
+  const selectedFolder = models.find((model) => model.name === selected)?.folder ?? "";
+  const [open, setOpen] = useState<Set<string>>(() => new Set(ancestorPaths(selectedFolder)));
+
+  useEffect(() => {
+    const paths = ancestorPaths(selectedFolder);
+    if (!paths.length) return;
+    setOpen((current) => {
+      const next = new Set(current);
+      for (const path of paths) next.add(path);
+      return next;
+    });
+  }, [selectedFolder]);
+
+  if (!models.length) return <p className="px-2 py-3 text-sm text-subtle">No models match.</p>;
+
+  return (
+    <ModelBranch
+      node={tree}
+      depth={0}
+      selected={selected}
+      open={open}
+      filtering={filtering}
+      onToggle={(path) =>
+        setOpen((current) => {
+          const next = new Set(current);
+          if (next.has(path)) next.delete(path);
+          else next.add(path);
+          return next;
+        })
+      }
+      onChoose={onChoose}
+    />
+  );
+}
+
+function ModelBranch({
+  node,
+  depth,
+  selected,
+  open,
+  filtering,
+  onToggle,
+  onChoose,
+}: {
+  node: FolderNode;
+  depth: number;
+  selected: string;
+  open: Set<string>;
+  filtering: boolean;
+  onToggle: (path: string) => void;
+  onChoose: (name: string) => void;
+}) {
+  return (
+    <ul className={depth ? "ml-2 border-l border-border pl-1" : "mt-1"}>
+      {node.folders.map((folder) => {
+        const expanded = filtering || open.has(folder.path);
+        return (
+          <li key={folder.path}>
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => onToggle(folder.path)}
+              className="flex min-h-11 w-full items-center gap-2 rounded-sm px-2 text-left text-muted hover:bg-surface-2 hover:text-fg"
+            >
+              <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", expanded && "rotate-90")}>
+                ›
+              </span>
+              <span className="truncate text-sm">{folder.name}</span>
+              <span className="ml-auto shrink-0 text-sm text-subtle">{modelCount(folder)}</span>
+            </button>
+            {expanded ? (
+              <ModelBranch
+                node={folder}
+                depth={depth + 1}
+                selected={selected}
+                open={open}
+                filtering={filtering}
+                onToggle={onToggle}
+                onChoose={onChoose}
+              />
+            ) : null}
+          </li>
+        );
+      })}
+      {node.models.map((model) => {
+        const active = model.name === selected;
+        return (
+          <li key={model.name}>
+            <button
+              type="button"
+              onClick={() => onChoose(model.name)}
+              className={cx(
+                "flex min-h-11 w-full items-center justify-between gap-2 rounded-sm px-2 text-left",
+                active ? "bg-surface-2 text-fg" : "text-muted hover:bg-surface-2 hover:text-fg",
+              )}
+            >
+              <span className="truncate font-mono text-sm">{model.name}</span>
+              <span className="shrink-0 text-sm text-subtle">{LAYER_LABEL[inferLayer(model.name)]}</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

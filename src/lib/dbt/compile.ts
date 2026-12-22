@@ -22,6 +22,8 @@ export type ModelDef = {
   sql: string;
   description: string;
   columns?: { name: string; description: string }[];
+  /** Path under the dbt model directory, without the file name. Empty at the root. */
+  folder?: string;
 };
 
 export type ProjectReference = {
