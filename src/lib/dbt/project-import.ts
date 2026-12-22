@@ -17,8 +17,10 @@ export type LoadedProject = {
   issues: string[];
 };
 
-const MAX_SQL = 150;
+const MAX_SQL = 600;
+const MAX_SQL_BYTES = 3_500_000;
 const MAX_BYTES = 250_000;
+const SKIP_DIRS = new Set(["target", "dbt_packages", "dbt_internal_packages", "node_modules", ".git", "logs", ".venv"]);
 
 export function parseProjectLocator(input: string, branch = ""): GithubLocator | { error: string } {
   const raw = input.trim();
@@ -286,12 +288,15 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       return /\.sql$/i.test(rel) && inPaths(rel, docPaths);
     })
     .sort((a, b) => a.path.localeCompare(b.path));
-  if (sql.length > MAX_SQL) {
-    issues.push(`Loaded the first ${MAX_SQL} models of ${sql.length}. Narrow the folder if you need the rest.`);
+  const picked = pickSqlFiles(sql, MAX_SQL, MAX_SQL_BYTES);
+  if (picked.omitted > 0) {
+    issues.push(
+      `Scanned every folder. Loaded ${picked.files.length} of ${sql.length} models so each directory is represented. Narrow the folder if you need the rest.`,
+    );
   }
   const taken = new Set<string>();
   const models: ModelDef[] = [];
-  for (const file of sql.slice(0, MAX_SQL)) {
+  for (const file of picked.files) {
     const stem = file.path.split("/").pop()?.replace(/\.sql$/i, "") ?? "model";
     let name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(stem) ? stem : stem.replace(/[^A-Za-z0-9_]/g, "_");
     if (!/^[A-Za-z_]/.test(name)) name = `model_${name}`;
@@ -335,6 +340,43 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
   };
 }
 
+/** Take models from every directory before any one directory fills the cap. */
+export function pickSqlFiles(files: TextFile[], limit = MAX_SQL, byteBudget = MAX_SQL_BYTES): { files: TextFile[]; omitted: number } {
+  const byDir = new Map<string, TextFile[]>();
+  for (const file of files) {
+    const dir = file.path.split("/").slice(0, -1).join("/");
+    const list = byDir.get(dir) ?? [];
+    list.push(file);
+    byDir.set(dir, list);
+  }
+  for (const list of byDir.values()) list.sort((a, b) => a.path.localeCompare(b.path));
+  const dirs = [...byDir.keys()].sort((a, b) => a.localeCompare(b));
+  const queues = dirs.map((dir) => byDir.get(dir) ?? []);
+  const picked: TextFile[] = [];
+  let bytes = 0;
+  let remaining = files.length;
+  while (remaining > 0 && picked.length < limit) {
+    let progressed = false;
+    for (const queue of queues) {
+      if (!queue.length || picked.length >= limit) continue;
+      const next = queue[0];
+      if (bytes + next.text.length > byteBudget && picked.length > 0) {
+        remaining -= queue.length;
+        queue.length = 0;
+        continue;
+      }
+      queue.shift();
+      picked.push(next);
+      bytes += next.text.length;
+      remaining -= 1;
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+  picked.sort((a, b) => a.path.localeCompare(b.path));
+  return { files: picked, omitted: files.length - picked.length };
+}
+
 function modelFolder(rel: string, roots: string[]): string {
   const dir = rel.replace(/\\/g, "/").split("/").slice(0, -1).join("/");
   const prefixes = roots
@@ -357,7 +399,31 @@ function projectFileForRoot(path: string, root: string): boolean {
   return /dbt_project\.ya?ml$/i.test(path) && path.replace(/\/?dbt_project\.ya?ml$/i, "") === root;
 }
 
-type TreeEntry = { path?: string; type?: string; size?: number };
+type TreeEntry = { path?: string; type?: string; size?: number; sha?: string };
+
+async function listGithubTree(repoUrl: string, sha: string): Promise<TreeEntry[]> {
+  const body = asRecord(await githubJson(`${repoUrl}/git/trees/${sha}?recursive=1`));
+  const entries = Array.isArray(body?.tree) ? (body.tree as TreeEntry[]) : [];
+  if (body?.truncated !== true) return entries;
+  return walkGithubTree(repoUrl, sha, "");
+}
+
+async function walkGithubTree(repoUrl: string, sha: string, prefix: string): Promise<TreeEntry[]> {
+  const body = asRecord(await githubJson(`${repoUrl}/git/trees/${sha}`));
+  const entries = Array.isArray(body?.tree) ? (body.tree as TreeEntry[]) : [];
+  const out: TreeEntry[] = [];
+  for (const item of entries) {
+    const name = item.path ?? "";
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (item.type === "tree" && item.sha) {
+      if (SKIP_DIRS.has(name)) continue;
+      out.push(...(await walkGithubTree(repoUrl, item.sha, path)));
+      continue;
+    }
+    if (item.type === "blob") out.push({ ...item, path });
+  }
+  return out;
+}
 
 async function githubJson(url: string): Promise<unknown> {
   const response = await fetch(url, {
@@ -381,11 +447,7 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
   const ref = resolved.ref || defaultBranch;
   const commit = asRecord(await githubJson(`${repoUrl}/commits/${encodeURIComponent(ref)}`));
   const sha = commit && typeof commit.sha === "string" ? commit.sha : ref;
-  const treeBody = asRecord(await githubJson(`${repoUrl}/git/trees/${sha}?recursive=1`));
-  const tree = Array.isArray(treeBody?.tree) ? (treeBody.tree as TreeEntry[]) : [];
-  if (treeBody?.truncated === true) {
-    throw new Error("That repository tree is too large to scan. Paste a github.com URL that includes the dbt folder.");
-  }
+  const tree = await listGithubTree(repoUrl, sha);
   const wanted = tree.filter((item) => {
     if (item.type !== "blob" || !item.path) return false;
     if ((item.size ?? 0) > MAX_BYTES) return false;
@@ -439,6 +501,32 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     throw new Error(loaded.issues[0] ?? "No dbt project was found there.");
   }
   return loaded;
+}
+
+export type DirectoryEntry = {
+  kind: "file" | "directory";
+  name: string;
+  getFile?: () => Promise<File>;
+  entries?: () => AsyncIterable<[string, DirectoryEntry]>;
+};
+
+/** Depth-first scan. Skips build and package directories. */
+export async function readDirectory(entry: DirectoryEntry, prefix: string, out: TextFile[] = []): Promise<TextFile[]> {
+  const entries = entry.entries?.();
+  if (!entries) return out;
+  for await (const [name, child] of entries) {
+    if (child.kind === "directory") {
+      if (SKIP_DIRS.has(name)) continue;
+      await readDirectory(child, prefix ? `${prefix}/${name}` : name, out);
+      continue;
+    }
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (!/\.(sql|ya?ml)$/i.test(path)) continue;
+    const file = await child.getFile?.();
+    if (!file || file.size > MAX_BYTES) continue;
+    out.push({ path, text: await file.text() });
+  }
+  return out;
 }
 
 export async function readChosenFiles(list: FileList): Promise<TextFile[]> {

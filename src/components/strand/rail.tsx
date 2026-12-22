@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { inferLayer, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
-import { loadGithubProject, projectFromFiles, readChosenFiles } from "@/lib/dbt/project-import";
+import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx, FieldLabel } from "./ui";
 
@@ -58,13 +58,48 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
       const files = await readChosenFiles(list);
       const first = [...list].find((file) => (file as File & { webkitRelativePath?: string }).webkitRelativePath);
       const root = (first as File & { webkitRelativePath?: string } | undefined)?.webkitRelativePath?.split("/")[0];
-      const loaded = projectFromFiles(files, { kind: "folder", label: root || "Local folder" });
-      if (!loaded.project.models.length && !loaded.project.sources.length) {
-        setLoadIssues(loaded.issues);
-        setLoadStatus(loaded.issues[0] ?? "No dbt project was found in that folder.");
-        return;
+      finishFolder(files, root || "Local folder");
+    } catch (error) {
+      setLoadStatus(error instanceof Error ? error.message : "Could not read that folder.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function finishFolder(files: { path: string; text: string }[], label: string) {
+    const loaded = projectFromFiles(files, { kind: "folder", label });
+    if (!loaded.project.models.length && !loaded.project.sources.length) {
+      setLoadIssues(loaded.issues);
+      setLoadStatus(loaded.issues[0] ?? "No dbt project was found in that folder.");
+      return;
+    }
+    applyLoaded(loaded);
+  }
+
+  async function chooseFolder() {
+    const picker = (
+      window as Window & {
+        showDirectoryPicker?: (options?: { mode?: "read" }) => Promise<FileSystemDirectoryHandle>;
       }
-      applyLoaded(loaded);
+    ).showDirectoryPicker;
+    if (typeof picker !== "function") {
+      folderRef.current?.click();
+      return;
+    }
+    let handle: FileSystemDirectoryHandle;
+    try {
+      handle = await picker({ mode: "read" });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      folderRef.current?.click();
+      return;
+    }
+    setLoading(true);
+    setLoadStatus(null);
+    setLoadIssues([]);
+    try {
+      const files = await readDirectory(handle as unknown as DirectoryEntry, handle.name);
+      finishFolder(files, handle.name);
     } catch (error) {
       setLoadStatus(error instanceof Error ? error.message : "Could not read that folder.");
     } finally {
@@ -149,7 +184,7 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
             event.target.value = "";
           }}
         />
-        <Button className="w-full" disabled={loading} onClick={() => folderRef.current?.click()}>
+        <Button className="w-full" disabled={loading} onClick={() => void chooseFolder()}>
           Choose folder
         </Button>
         <p className="text-sm text-subtle">Public repos load in the browser. Private projects need the folder.</p>

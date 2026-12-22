@@ -45,7 +45,23 @@ const memoryStorage: Storage = {
 
 function storage(): Storage {
   if (typeof window === "undefined") return memoryStorage;
-  return window.localStorage;
+  const local = window.localStorage;
+  return {
+    get length() {
+      return local.length;
+    },
+    clear: () => local.clear(),
+    getItem: (key) => local.getItem(key),
+    key: (index) => local.key(index),
+    removeItem: (key) => local.removeItem(key),
+    setItem: (key, value) => {
+      try {
+        local.setItem(key, value);
+      } catch {
+        // A large scanned project can exceed the browser quota. Keep the session.
+      }
+    },
+  };
 }
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;

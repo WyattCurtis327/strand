@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compileModel } from "./compile.ts";
-import { parseProjectLocator, projectFromFiles } from "./project-import.ts";
+import { parseProjectLocator, pickSqlFiles, projectFromFiles, readDirectory, type DirectoryEntry } from "./project-import.ts";
 import { DEFAULT_SETTINGS } from "./sample.ts";
 
 test("parseProjectLocator accepts owner/repo and github tree urls", () => {
@@ -108,4 +108,51 @@ models:
     schema: loaded.schema,
   });
   assert.match(compiled.sql, /`northline`\.`bronze`\.`raw_orders`/);
+});
+
+test("pickSqlFiles takes a model from every directory before filling one", () => {
+  const picked = pickSqlFiles(
+    [
+      { path: "models/bronze/1.sql", text: "a" },
+      { path: "models/bronze/2.sql", text: "a" },
+      { path: "models/silver/nested/3.sql", text: "b" },
+    ],
+    2,
+    1000,
+  );
+  assert.equal(picked.omitted, 1);
+  assert.deepEqual(
+    picked.files.map((file) => file.path),
+    ["models/bronze/1.sql", "models/silver/nested/3.sql"],
+  );
+});
+
+test("readDirectory walks nested folders and skips package builds", async () => {
+  const file = (name: string, text: string): DirectoryEntry => ({
+    kind: "file",
+    name,
+    getFile: async () => new File([text], name),
+  });
+  const dir = (name: string, children: Record<string, DirectoryEntry>): DirectoryEntry => ({
+    kind: "directory",
+    name,
+    entries: async function* () {
+      for (const [childName, child] of Object.entries(children)) yield [childName, child];
+    },
+  });
+  const tree = dir("pilot", {
+    "dbt_project.yml": file("dbt_project.yml", "name: pilot\n"),
+    models: dir("models", {
+      bronze: dir("bronze", { "a.sql": file("a.sql", "select 1") }),
+      target: dir("target", { "skip.sql": file("skip.sql", "select 9") }),
+      silver: dir("silver", {
+        nested: dir("nested", { "b.sql": file("b.sql", "select 2") }),
+      }),
+    }),
+  });
+  const files = await readDirectory(tree, "pilot");
+  assert.deepEqual(
+    files.map((item) => item.path).sort(),
+    ["pilot/dbt_project.yml", "pilot/models/bronze/a.sql", "pilot/models/silver/nested/b.sql"],
+  );
 });
