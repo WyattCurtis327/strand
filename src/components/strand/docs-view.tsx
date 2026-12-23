@@ -7,6 +7,18 @@ import { CompileNotes } from "./compile-view";
 import type { Inspect } from "./resource-view";
 import { Button, controlClass, cx, useCopy } from "./ui";
 
+function downloadMarkdown(name: string, markdown: string) {
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${name.replace(/[^\w.-]+/g, "_")}.md`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => void }) {
   const project = useStrand((s) => s.project);
   const settings = useStrand((s) => s.settings);
@@ -40,9 +52,14 @@ export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => 
       </p>
       <div className="mt-1 flex flex-wrap items-start justify-between gap-3">
         <h1 className="font-mono text-xl font-medium tracking-tight text-balance">{doc.name}</h1>
-        <Button variant="primary" onClick={() => void copy("md", markdown)}>
-          {copied === "md" ? "Copied" : "Copy write-up"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="primary" onClick={() => downloadMarkdown(doc.name, markdown)}>
+            Download markdown
+          </Button>
+          <Button variant="quiet" onClick={() => void copy("md", markdown)}>
+            {copied === "md" ? "Copied" : "Copy markdown"}
+          </Button>
+        </div>
       </div>
       <label className="mt-4 block">
         <span className="text-sm text-muted">Author note</span>
