@@ -132,17 +132,9 @@ export function Rail({
     <aside
       className={cx(
         "z-20 min-h-0 flex-col border-border bg-surface",
-        tall
-          ? cx(
-              open ? "fixed inset-0 z-30 flex" : "hidden",
-              "md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:border-r",
-              wide ? "md:w-[42rem]" : "md:w-96",
-            )
-          : cx(
-              open ? "fixed inset-0 flex" : "hidden",
-              "md:static md:flex md:shrink-0 md:border-r",
-              wide ? "md:w-[42rem]" : "md:w-96",
-            ),
+        open ? "fixed inset-0 z-30 flex md:static md:inset-auto md:z-auto" : "hidden",
+        "md:col-start-1 md:flex md:min-h-0 md:border-r",
+        tall ? "md:row-span-2 md:row-start-1" : "md:row-start-2",
       )}
     >
       <div className="border-b border-border">

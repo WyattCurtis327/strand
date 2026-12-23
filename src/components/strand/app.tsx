@@ -39,8 +39,18 @@ export function StrandApp() {
   }, [project.models, selected, setSelected]);
 
   return (
-    <div className="flex h-dvh min-h-0 flex-col bg-bg text-fg">
-      <header className={cx("border-b border-border", tallRail && (wideRail ? "md:pl-[42rem]" : "md:pl-96"))}>
+    <div
+      className={cx(
+        "grid h-dvh min-h-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-bg text-fg",
+        wideRail ? "md:grid-cols-[42rem_minmax(0,1fr)]" : "md:grid-cols-[24rem_minmax(0,1fr)]",
+      )}
+    >
+      <header
+        className={cx(
+          "min-w-0 border-b border-border md:row-start-1",
+          tallRail ? "md:col-start-2" : "md:col-span-2",
+        )}
+      >
         <div className="flex items-start justify-between gap-3 px-4 pt-4">
           <div className="min-w-0">
             <div className="flex items-center gap-3">
@@ -174,21 +184,19 @@ export function StrandApp() {
           </label>
         </div>
       </header>
-      <div className={cx("relative flex min-h-0 flex-1", tallRail && (wideRail ? "md:pl-[42rem]" : "md:pl-96"))}>
-        <Rail
-          open={modelsOpen}
-          tall={tallRail}
-          wide={wideRail}
-          onToggleTall={() => setTallRail((value) => !value)}
-          onToggleWide={() => setWideRail((value) => !value)}
-          onClose={() => setModelsOpen(false)}
-        />
-        <main className="min-w-0 flex-1 overflow-auto">
+      <Rail
+        open={modelsOpen}
+        tall={tallRail}
+        wide={wideRail}
+        onToggleTall={() => setTallRail((value) => !value)}
+        onToggleWide={() => setWideRail((value) => !value)}
+        onClose={() => setModelsOpen(false)}
+      />
+      <main className="min-h-0 min-w-0 overflow-auto md:col-start-2 md:row-start-2">
           {tab === "compile" ? <CompileView /> : null}
           {tab === "lineage" ? <LineageView /> : null}
           {tab === "docs" ? <DocsView /> : null}
         </main>
-      </div>
     </div>
   );
 }
