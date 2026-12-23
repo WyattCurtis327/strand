@@ -13,6 +13,36 @@ test("the fusion column_lineage parquet path is recognized", () => {
   assert.equal(isColumnLineageParquet("dbt/target/compiled/model.sql"), false);
 });
 
+test("dbt column_lineage rows use to_ and from_ columns", () => {
+  const { edges, mapped } = edgesFromRows([
+    {
+      to_node_unique_id: "model.dbt_prism_pilot.slv_conf_lead_transaction_association_hb",
+      to_column_name: "lead_guid",
+      from_node_unique_id: "model.dbt_prism_pilot.slv_conf_lead",
+      from_column_name: "lead_guid",
+      lineage_kind: "passthrough",
+      ingested_at: "2026-12-22T00:00:00Z",
+    },
+    {
+      to_node_unique_id: "model.dbt_prism_pilot.slv_conf_lead",
+      to_column_name: "lead_guid",
+      from_node_unique_id: "source.dbt_prism_pilot.raw.leads",
+      from_column_name: "lead_id",
+      lineage_kind: "renamed",
+    },
+  ]);
+  assert.equal(mapped, true);
+  assert.equal(edges[0]?.node, "slv_conf_lead_transaction_association_hb");
+  assert.equal(edges[0]?.column, "lead_guid");
+  assert.equal(edges[0]?.parent, "slv_conf_lead");
+  assert.equal(edges[0]?.parentColumn, "lead_guid");
+  assert.equal(edges[0]?.via, "direct");
+  assert.equal(edges[1]?.parent, "source:raw.leads");
+  assert.equal(edges[1]?.parentKind, "source");
+  assert.equal(edges[1]?.parentColumn, "lead_id");
+  assert.equal(edges[1]?.via, "rename");
+});
+
 test("flat dbt column lineage rows become edges", () => {
   const { edges, mapped } = edgesFromRows([
     {

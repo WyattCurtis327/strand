@@ -4,11 +4,11 @@ import type { ColumnEdge } from "./compile.ts";
 
 export type LineageFile = { path: string; bytes: ArrayBuffer };
 
-const NODE_FIELDS = ["unique_id", "node_unique_id", "model_unique_id", "output_unique_id", "resource_unique_id", "node_id"];
-const COLUMN_FIELDS = ["column_name", "column", "output_column", "output_column_name", "name"];
-const PARENT_NODE_FIELDS = ["parent_unique_id", "input_unique_id", "source_unique_id", "depends_on_unique_id", "upstream_unique_id", "parent_node_unique_id"];
-const PARENT_COLUMN_FIELDS = ["parent_column_name", "parent_column", "input_column_name", "input_column", "source_column_name", "source_column", "upstream_column_name"];
-const VIA_FIELDS = ["relationship", "transformation_type", "lineage_type", "change_type", "transform_type", "dependency_type"];
+const NODE_FIELDS = ["to_node_unique_id", "unique_id", "node_unique_id", "model_unique_id", "output_unique_id", "resource_unique_id", "node_id"];
+const COLUMN_FIELDS = ["to_column_name", "column_name", "column", "output_column", "output_column_name", "name"];
+const PARENT_NODE_FIELDS = ["from_node_unique_id", "parent_unique_id", "input_unique_id", "source_unique_id", "depends_on_unique_id", "upstream_unique_id", "parent_node_unique_id"];
+const PARENT_COLUMN_FIELDS = ["from_column_name", "parent_column_name", "parent_column", "input_column_name", "input_column", "source_column_name", "source_column", "upstream_column_name"];
+const VIA_FIELDS = ["lineage_kind", "relationship", "transformation_type", "lineage_type", "change_type", "transform_type", "dependency_type"];
 const PARENT_LIST_FIELDS = ["parent_columns", "parents", "input_columns", "inputs", "upstream_columns"];
 
 export function isColumnLineageParquet(path: string): boolean {
@@ -41,12 +41,13 @@ function nodeOf(unique: string): { id: string; kind: "model" | "source" } | null
 }
 
 function viaOf(raw: string, column: string, parentColumn: string): ColumnEdge["via"] {
-  const value = raw.toLowerCase();
-  if (value.includes("pass")) return "direct";
-  if (value.includes("rename")) return "rename";
-  if (value.includes("star") || value === "*") return "star";
-  if (/(transform|formula|calcul|deriv|aggregat|expression)/.test(value)) return "expression";
-  if (!value) return column.toLowerCase() === parentColumn.toLowerCase() ? "direct" : "rename";
+  const value = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  if (value.includes("star") || value === "*" || value.includes("wildcard")) return "star";
+  if (value.includes("rename") || value === "alias") return "rename";
+  if (/(transform|formula|calcul|deriv|aggregat|expression|complex)/.test(value)) return "expression";
+  if (!value || /^(direct|identity|copy|passthrough|pass_through|same)$/.test(value)) {
+    return column.toLowerCase() === parentColumn.toLowerCase() ? "direct" : "rename";
+  }
   return column.toLowerCase() === parentColumn.toLowerCase() ? "direct" : "expression";
 }
 
