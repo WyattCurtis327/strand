@@ -1,11 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronRight, UnfoldVertical } from "lucide-react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
 
-export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function Rail({
+  open,
+  onClose,
+  tall,
+  onToggleTall,
+}: {
+  open: boolean;
+  onClose: () => void;
+  tall: boolean;
+  onToggleTall: () => void;
+}) {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
   const setSelected = useStrand((s) => s.setSelected);
@@ -40,6 +50,9 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
   const readOnly = isReadOnlyProject(project);
   const [projectOpen, setProjectOpen] = useState(() => !readOnly);
   const [referenceOpen, setReferenceOpen] = useState(() => !readOnly);
+  const [showModels, setShowModels] = useState(true);
+  const [showSources, setShowSources] = useState(false);
+  const [showVars, setShowVars] = useState(false);
 
   function choose(name: string) {
     setSelected(name);
@@ -115,8 +128,9 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
     <aside
       className={cx(
         "z-20 min-h-0 flex-col border-border bg-surface",
-        open ? "fixed inset-0 flex" : "hidden",
-        "md:static md:flex md:w-96 md:shrink-0 md:border-r",
+        tall
+          ? cx(open ? "fixed inset-0 z-30 flex" : "hidden", "md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:w-96 md:border-r")
+          : cx(open ? "fixed inset-0 flex" : "hidden", "md:static md:flex md:w-96 md:shrink-0 md:border-r"),
       )}
     >
       <div className="border-b border-border">
@@ -135,6 +149,10 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
             <span className="shrink-0 text-sm">Project</span>
             {projectOpen ? null : <span className="truncate font-mono text-sm text-fg">{project.name}</span>}
           </button>
+          <Button className="hidden shrink-0 md:inline-flex" variant="ghost" aria-pressed={tall} onClick={onToggleTall}>
+            <UnfoldVertical aria-hidden className="size-4" strokeWidth={1.75} />
+            {tall ? "Shorter" : "Full height"}
+          </Button>
           <Button className="md:hidden" variant="ghost" onClick={onClose}>
             Close
           </Button>
@@ -255,176 +273,182 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
           </form>
         ) : null}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
-        <label className="block px-1">
-          <span className="sr-only">Search models</span>
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search models"
-            className={controlClass}
-          />
-        </label>
-        <p className="mt-4 px-1 text-sm text-subtle">Models</p>
-        <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
-
-        {readOnly ? (
-          <p className="mt-3 px-1 text-sm text-subtle">Read only. Models, sources, and vars stay as they were loaded.</p>
-        ) : (
-          <form
-            className="mt-3 flex gap-2 px-1"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const error = addModel(draft);
-              setDraftError(error);
-              if (!error) {
-                setDraft("");
-                setTab("compile");
-                onClose();
-              }
-            }}
-          >
-            <input
-              value={draft}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                setDraftError(null);
-              }}
-              placeholder="new_model"
-              aria-label="New model name"
-              className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-            />
-            <Button type="submit" variant="primary">
-              Add
-            </Button>
-          </form>
-        )}
-        {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
-        {!readOnly && selected ? (
-          <div className="mt-2 px-1">
-            {confirming === selected ? (
-              <div className="flex gap-2">
-                <Button variant="quiet" onClick={() => deleteModel(selected)}>
-                  Delete {selected}
-                </Button>
-                <Button variant="ghost" onClick={() => setConfirming(null)}>
-                  Cancel
-                </Button>
-              </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <PaneSection title="Models" count={project.models.length} open={showModels} onToggle={() => setShowModels((value) => !value)} className="min-h-0 flex-1">
+          <div className="min-h-0 flex-1 overflow-auto px-3 pb-3">
+            <label className="block px-1">
+              <span className="sr-only">Search models</span>
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search models"
+                className={controlClass}
+              />
+            </label>
+            <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
+            {readOnly ? (
+              <p className="mt-3 px-1 text-sm text-subtle">Read only. Models, sources, and vars stay as they were loaded.</p>
             ) : (
-              <Button variant="ghost" onClick={() => setConfirming(selected)}>
-                Delete model
-              </Button>
-            )}
-          </div>
-        ) : null}
-
-        <p className="mt-6 px-1 text-sm text-subtle">Sources</p>
-        <ul className="mt-1">
-          {project.sources.map((source) => (
-            <li key={`${source.source}.${source.table}`} className="flex items-center justify-between gap-2 px-2 py-1">
-              <span className="min-w-0">
-                <span className="block truncate font-mono text-sm text-fg">
-                  {source.source}.{source.table}
-                </span>
-                <span className="block truncate text-sm text-subtle">
-                  {source.database}.{source.schema}
-                </span>
-              </span>
-              {!readOnly ? (
-                <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
-                  Remove
+              <form
+                className="mt-3 flex gap-2 px-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const error = addModel(draft);
+                  setDraftError(error);
+                  if (!error) {
+                    setDraft("");
+                    setTab("compile");
+                    onClose();
+                  }
+                }}
+              >
+                <input
+                  value={draft}
+                  onChange={(event) => {
+                    setDraft(event.target.value);
+                    setDraftError(null);
+                  }}
+                  placeholder="new_model"
+                  aria-label="New model name"
+                  className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                />
+                <Button type="submit" variant="primary">
+                  Add
                 </Button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-        {!readOnly ? (
-          <form
-            className="mt-2 grid grid-cols-2 gap-2 px-1"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const source: SourceDef = {
-                source: sourceDraft.source.trim(),
-                table: sourceDraft.table.trim(),
-                schema: sourceDraft.schema.trim() || sourceDraft.source.trim(),
-                database: settings.database || "analytics",
-                description: "",
-              };
-              if (!/^[A-Za-z_]\w*$/.test(source.source) || !/^[A-Za-z_]\w*$/.test(source.table)) return;
-              addSource(source);
-              setSourceDraft({ ...sourceDraft, table: "" });
-            }}
-          >
-            <input
-              value={sourceDraft.source}
-              onChange={(event) => setSourceDraft({ ...sourceDraft, source: event.target.value })}
-              aria-label="Source name"
-              placeholder="source"
-              className={cx(controlClass, "font-mono")}
-            />
-            <input
-              value={sourceDraft.table}
-              onChange={(event) => setSourceDraft({ ...sourceDraft, table: event.target.value })}
-              aria-label="Source table"
-              placeholder="table"
-              className={cx(controlClass, "font-mono")}
-            />
-            <input
-              value={sourceDraft.schema}
-              onChange={(event) => setSourceDraft({ ...sourceDraft, schema: event.target.value })}
-              aria-label="Source schema"
-              placeholder="schema"
-              className={cx(controlClass, "col-span-2 font-mono")}
-            />
-            <Button type="submit" className="col-span-2">
-              Add source
-            </Button>
-          </form>
-        ) : null}
-
-        <p className="mt-6 px-1 text-sm text-subtle">Vars</p>
-        {readOnly ? (
-          <ul className="mt-1 space-y-1 px-2">
-            {project.vars.map((row) => (
-              <li key={row.key} className="truncate font-mono text-sm text-muted">
-                {row.key} = {row.value}
-              </li>
-            ))}
-            {project.vars.length === 0 ? <li className="text-sm text-subtle">No vars.</li> : null}
-          </ul>
-        ) : (
-          <>
-            <ul className="mt-1 space-y-2 px-1">
-              {project.vars.map((row, index) => (
-                <li key={index} className="flex gap-2">
-                  <input
-                    value={row.key}
-                    onChange={(event) => updateVar(index, { key: event.target.value })}
-                    aria-label={`Var ${index + 1} name`}
-                    placeholder="name"
-                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-                  />
-                  <input
-                    value={row.value}
-                    onChange={(event) => updateVar(index, { value: event.target.value })}
-                    aria-label={`Var ${index + 1} value`}
-                    placeholder="value"
-                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-                  />
-                  <Button variant="ghost" onClick={() => removeVar(index)} aria-label={`Remove var ${row.key || index + 1}`}>
-                    Remove
+              </form>
+            )}
+            {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
+            {!readOnly && selected ? (
+              <div className="mt-2 px-1">
+                {confirming === selected ? (
+                  <div className="flex gap-2">
+                    <Button variant="quiet" onClick={() => deleteModel(selected)}>
+                      Delete {selected}
+                    </Button>
+                    <Button variant="ghost" onClick={() => setConfirming(null)}>
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <Button variant="ghost" onClick={() => setConfirming(selected)}>
+                    Delete model
                   </Button>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </PaneSection>
+        <PaneSection title="Sources" count={project.sources.length} open={showSources} onToggle={() => setShowSources((value) => !value)}>
+          <div className="max-h-64 overflow-auto px-3 pb-3">
+            <ul>
+              {project.sources.map((source) => (
+                <li key={`${source.source}.${source.table}`} className="flex items-center justify-between gap-2 px-2 py-1">
+                  <span className="min-w-0">
+                    <span className="block truncate font-mono text-sm text-fg">
+                      {source.source}.{source.table}
+                    </span>
+                    <span className="block truncate text-sm text-subtle">
+                      {source.database}.{source.schema}
+                    </span>
+                  </span>
+                  {!readOnly ? (
+                    <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
+                      Remove
+                    </Button>
+                  ) : null}
                 </li>
               ))}
             </ul>
-            <div className="mt-2 px-1">
-              <Button variant="ghost" onClick={addVar}>
-                Add var
-              </Button>
-            </div>
-          </>
-        )}
+            {!readOnly ? (
+              <form
+                className="mt-2 grid grid-cols-2 gap-2 px-1"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const source: SourceDef = {
+                    source: sourceDraft.source.trim(),
+                    table: sourceDraft.table.trim(),
+                    schema: sourceDraft.schema.trim() || sourceDraft.source.trim(),
+                    database: settings.database || "analytics",
+                    description: "",
+                  };
+                  if (!/^[A-Za-z_]\w*$/.test(source.source) || !/^[A-Za-z_]\w*$/.test(source.table)) return;
+                  addSource(source);
+                  setSourceDraft({ ...sourceDraft, table: "" });
+                }}
+              >
+                <input
+                  value={sourceDraft.source}
+                  onChange={(event) => setSourceDraft({ ...sourceDraft, source: event.target.value })}
+                  aria-label="Source name"
+                  placeholder="source"
+                  className={cx(controlClass, "font-mono")}
+                />
+                <input
+                  value={sourceDraft.table}
+                  onChange={(event) => setSourceDraft({ ...sourceDraft, table: event.target.value })}
+                  aria-label="Source table"
+                  placeholder="table"
+                  className={cx(controlClass, "font-mono")}
+                />
+                <input
+                  value={sourceDraft.schema}
+                  onChange={(event) => setSourceDraft({ ...sourceDraft, schema: event.target.value })}
+                  aria-label="Source schema"
+                  placeholder="schema"
+                  className={cx(controlClass, "col-span-2 font-mono")}
+                />
+                <Button type="submit" className="col-span-2">
+                  Add source
+                </Button>
+              </form>
+            ) : null}
+          </div>
+        </PaneSection>
+        <PaneSection title="Vars" count={project.vars.length} open={showVars} onToggle={() => setShowVars((value) => !value)}>
+          <div className="max-h-64 overflow-auto px-3 pb-3">
+            {readOnly ? (
+              <ul className="space-y-1 px-2">
+                {project.vars.map((row) => (
+                  <li key={row.key} className="truncate font-mono text-sm text-muted">
+                    {row.key} = {row.value}
+                  </li>
+                ))}
+                {project.vars.length === 0 ? <li className="text-sm text-subtle">No vars.</li> : null}
+              </ul>
+            ) : (
+              <>
+                <ul className="space-y-2 px-1">
+                  {project.vars.map((row, index) => (
+                    <li key={index} className="flex gap-2">
+                      <input
+                        value={row.key}
+                        onChange={(event) => updateVar(index, { key: event.target.value })}
+                        aria-label={`Var ${index + 1} name`}
+                        placeholder="name"
+                        className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                      />
+                      <input
+                        value={row.value}
+                        onChange={(event) => updateVar(index, { value: event.target.value })}
+                        aria-label={`Var ${index + 1} value`}
+                        placeholder="value"
+                        className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                      />
+                      <Button variant="ghost" onClick={() => removeVar(index)} aria-label={`Remove var ${row.key || index + 1}`}>
+                        Remove
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+                <div className="mt-2 px-1">
+                  <Button variant="ghost" onClick={addVar}>
+                    Add var
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        </PaneSection>
       </div>
       <div className="flex gap-2 border-t border-border p-3">
         <input
@@ -457,6 +481,42 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
         </Button>
       </div>
     </aside>
+  );
+}
+
+function PaneSection({
+  title,
+  count,
+  open,
+  onToggle,
+  className,
+  children,
+}: {
+  title: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className={cx("flex min-h-0 flex-col border-t border-border", className)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex h-11 shrink-0 items-center gap-2 px-4 text-left text-muted hover:text-fg"
+      >
+        <ChevronRight
+          aria-hidden
+          className={cx("size-4 shrink-0 text-subtle transition-transform", open && "rotate-90")}
+          strokeWidth={1.75}
+        />
+        <span className="text-sm">{title}</span>
+        <span className="text-sm text-subtle">{count}</span>
+      </button>
+      {open ? children : null}
+    </section>
   );
 }
 
