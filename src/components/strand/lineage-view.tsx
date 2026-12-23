@@ -23,6 +23,9 @@ const VIA_STROKE: Record<ColumnVia, string> = {
 function viaLabel(step: ColumnStep): string {
   if (step.kind === "source") return "source column";
   if (step.via === "here" && !step.expression) return "defined in this model";
+  if (step.from && step.via === "rename") return `renamed from ${step.from}`;
+  if (step.from && step.via === "expression") return `calculated from ${step.from}`;
+  if (step.from && step.via === "star") return `carried from ${step.from}`;
   return VIA[step.via];
 }
 

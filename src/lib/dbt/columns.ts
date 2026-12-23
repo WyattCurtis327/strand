@@ -6,6 +6,8 @@ export type ColumnStep = {
   id: string;
   label: string;
   column: string;
+  /** Upstream field names when this hop changed the name or the formula. */
+  from: string;
   expression: string;
   via: ColumnVia;
   kind: "model" | "source" | "package";
@@ -617,6 +619,15 @@ function modelColumns(sql: string, project: Project, ctx: ResolveCtx): string[] 
   return columnsOfSql(sql, new Map(), project, ctx, new Set()).names;
 }
 
+function cameFrom(names: string[], column: string): string {
+  const unique: string[] = [];
+  for (const name of names) {
+    if (!name || same(name, column) || unique.some((item) => same(item, name))) continue;
+    unique.push(name);
+  }
+  return unique.join(", ");
+}
+
 function labelOf(id: string): string {
   if (id.startsWith("source:")) return id.slice("source:".length);
   if (id.startsWith("package:")) return id.slice("package:".length);
@@ -657,10 +668,15 @@ function recordedLineage(project: Project, model: string, column: string | null)
     if (!id || guard.has(key) || guard.size > 24) return [];
     const parents = parentsOf(id, name).slice(0, 6);
     const via = viaOfHits(parents);
+    const from = cameFrom(
+      parents.map((edge) => edge.parentColumn),
+      name,
+    );
     const step: ColumnStep = {
       id,
       label: labelOf(id),
       column: name,
+      from,
       expression: "",
       via,
       kind: id.startsWith("source:") ? "source" : "model",
@@ -677,26 +693,50 @@ function recordedLineage(project: Project, model: string, column: string | null)
 
   const downstream: ColumnStep[] = [];
   const seen = new Set<string>();
-  for (const edge of byParent.get(keyOf(model, column)) ?? []) {
-    const key = keyOf(edge.node, edge.column);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    downstream.push({
-      id: edge.node,
-      label: labelOf(edge.node),
-      column: edge.column,
-      expression: "",
-      via: edge.via,
-      kind: "model",
-    });
-    if (downstream.length >= 30) break;
-  }
+  const down = (id: string, name: string, depth: number) => {
+    if (depth > 4 || downstream.length >= 30) return;
+    for (const edge of byParent.get(keyOf(id, name)) ?? []) {
+      const key = keyOf(edge.node, edge.column);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      downstream.push({
+        id: edge.node,
+        label: labelOf(edge.node),
+        column: edge.column,
+        from: cameFrom([edge.parentColumn], edge.column),
+        expression: "",
+        via: edge.via,
+        kind: "model",
+      });
+      down(edge.node, edge.column, depth + 1);
+    }
+  };
+  down(model, column, 0);
   return { columns, paths: walk(model, column, new Set()), downstream };
 }
 
 export function columnLineage(project: Project, settings: CompileSettings, model: string, column: string | null): ColumnTrace {
   if (project.columnEdges?.length) {
     const recorded = recordedLineage(project, model, column);
+    if (recorded && column) {
+      const needsFormula = recorded.paths.some((path) => path.some((step) => step.id === model && step.via === "expression" && !step.expression));
+      if (needsFormula) {
+        try {
+          const cache = new Map<string, string>();
+          const ctx: ResolveCtx = { settings, cache, lists: new Map(), nodes: relationIndex(project, settings) };
+          const hits = resolveQuery(compiledSql(project, settings, model, cache), column, new Map(), project, new Set(), ctx);
+          const expression = hits.find((hit) => hit.expression)?.expression ?? "";
+          if (expression) {
+            for (const path of recorded.paths) {
+              const step = path.at(-1);
+              if (step?.id === model && !step.expression) step.expression = expression;
+            }
+          }
+        } catch {
+          /* The recorded path still stands without a formula. */
+        }
+      }
+    }
     if (recorded) return recorded;
   }
   const cache = new Map<string, string>();
@@ -715,12 +755,20 @@ export function columnLineage(project: Project, settings: CompileSettings, model
     const nextGuard = new Set(guard);
     nextGuard.add(key);
     if (id.startsWith("source:") || id.startsWith("package:")) {
-      return [[{ id, label: labelOf(id), column: name, expression: name, via: "here", kind: id.startsWith("source:") ? "source" : "package" }]];
+      return [[{ id, label: labelOf(id), column: name, from: "", expression: name, via: "here", kind: id.startsWith("source:") ? "source" : "package" }]];
     }
     const hits = resolveQuery(compiledSql(project, settings, id, cache), name, new Map(), project, new Set(), ctx).filter((hit) => hit.id);
     const via = viaOfHits(hits);
     const expression = hits[0]?.expression ?? "";
-    const step: ColumnStep = { id, label: labelOf(id), column: name, expression, via, kind: "model" };
+    const step: ColumnStep = {
+      id,
+      label: labelOf(id),
+      column: name,
+      from: cameFrom(hits.map((hit) => hit.column), name),
+      expression,
+      via,
+      kind: "model",
+    };
     if (!hits.length) return [[step]];
     const paths = hits.flatMap((hit) => walk(hit.id, hit.column, nextGuard).map((path) => [...path, step]));
     return paths.length ? paths : [[step]];
@@ -759,6 +807,7 @@ export function columnLineage(project: Project, settings: CompileSettings, model
           id: child,
           label: child,
           column: output,
+          from: cameFrom([name], output),
           expression: origins.find((origin) => origin.id === id)?.expression ?? output,
           via,
           kind: "model",

@@ -125,4 +125,5 @@ test("recorded edges are followed instead of parsing SQL", () => {
   );
   assert.equal(trace.paths[0]?.[0]?.id, "source:erp.orders");
   assert.equal(trace.paths[0]?.at(-1)?.via, "rename");
+  assert.equal(trace.paths[0]?.at(-1)?.from, "status");
 });

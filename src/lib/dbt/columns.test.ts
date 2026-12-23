@@ -27,6 +27,7 @@ test("a renamed column follows the source through staging", () => {
   const path = trace.paths[0]?.map((step) => `${step.label}.${step.column}`);
   assert.deepEqual(path, ["erp.orders.status", "stg_orders.status", "int_order_payments.status", "fct_order_lines.order_status"]);
   assert.equal(trace.paths[0]?.at(-1)?.via, "rename");
+  assert.equal(trace.paths[0]?.at(-1)?.from, "status");
 });
 
 test("an aggregate column names the source column it sums", () => {
