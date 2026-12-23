@@ -129,6 +129,28 @@ models:
   assert.match(compiled.sql, /`northline`\.`bronze`\.`raw_orders`/);
 });
 
+test("whitespace-controlled macros are loaded and expanded", () => {
+  const loaded = projectFromFiles(
+    [
+      { path: "dbt_project.yml", text: "name: pc\n" },
+      {
+        path: "macros/src.sql",
+        text: "{%- macro pc_src(name) -%}\n{{ source('spoke', name) }}\n{%- endmacro -%}\n",
+      },
+      { path: "models/uses_src.sql", text: "select * from {{ pc_src('conversation') }}\n" },
+      {
+        path: "models/sources.yml",
+        text: "sources:\n  - name: spoke\n    database: silver\n    schema: spoke\n    tables:\n      - name: conversation\n",
+      },
+    ],
+    { kind: "folder", label: "pc" },
+  );
+  assert.equal(loaded.project.macros?.some((macro) => macro.name === "pc_src"), true);
+  const compiled = compileModel("uses_src", loaded.project, { ...DEFAULT_SETTINGS, database: "silver", schema: "spoke" });
+  assert.match(compiled.sql, /conversation/);
+  assert.doesNotMatch(compiled.sql, /pc_src\s*\(/);
+});
+
 test("macros and docs expand, and models past the cap stay searchable", () => {
   const loaded = projectFromFiles(
     [

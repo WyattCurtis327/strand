@@ -99,6 +99,25 @@ kept
   assert.match(result.sql, /kept/);
 });
 
+test("macro bodies and adapter.dispatch compile into the sql", () => {
+  const project = sampleProject();
+  project.name = "pc";
+  project.macros = [
+    { name: "pc_src", params: [{ name: "name" }], body: "\n{{ source('spoke', name) }}\n" },
+    { name: "src", params: [{ name: "name" }], body: "\n{{ return(adapter.dispatch('src')(name)) }}\n" },
+  ];
+  project.sources.push({ source: "spoke", table: "conversation", database: "silver", schema: "spoke", description: "" });
+  project.models.push({
+    name: "uses_src",
+    description: "",
+    sql: "select * from {{ pc_src('conversation') }}\nunion all\nselect * from {{ src('conversation') }}\n",
+  });
+  const result = compileModel("uses_src", project, { ...DEFAULT_SETTINGS });
+  assert.doesNotMatch(result.sql, /pc_src\s*\(/);
+  assert.doesNotMatch(result.sql, /adapter\.dispatch/);
+  assert.match(result.sql, /`silver`\.`spoke`\.`conversation`/);
+});
+
 test("jinja string escapes become real whitespace", () => {
   const project = sampleProject();
   project.models.push({

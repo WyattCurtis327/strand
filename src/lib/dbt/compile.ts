@@ -141,7 +141,8 @@ type Val =
   | { t: "map"; v: { key: string; value: Val }[] }
   | { t: "relation"; database: string; schema: string; identifier: string; config: Val; meta: Val; rendered: string; columns?: string[] }
   | { t: "error"; v: string }
-  | { t: "sql"; v: string };
+  | { t: "sql"; v: string }
+  | { t: "dispatch"; name: string; namespace: string };
 
 type Tok = {
   kind: "text" | "expr" | "stmt";
@@ -359,6 +360,8 @@ function stringify(v: Val): string {
       return v.v.map((entry) => `${entry.key}: ${stringify(entry.value)}`).join(", ");
     case "relation":
       return v.rendered;
+    case "dispatch":
+      return v.name;
     case "error":
       return v.v;
   }
@@ -381,6 +384,8 @@ function truthy(v: Val): boolean {
       return v.v.length > 0;
     case "relation":
       return true;
+    case "dispatch":
+      return true;
     case "error":
       return false;
   }
@@ -393,6 +398,7 @@ function valText(v: Val): string {
   if (v.t === "null") return "";
   if (v.t === "map") return v.v.map((entry) => `${entry.key}: ${valText(entry.value)}`).join(", ");
   if (v.t === "relation") return v.rendered;
+  if (v.t === "dispatch") return v.name;
   if (v.t === "error") return "";
   return v.v.map(valText).join(", ");
 }
@@ -722,6 +728,12 @@ class Parser {
         v = indexAt(v, index);
         continue;
       }
+      if (this.peek() === "(") {
+        const args = this.parseArgs();
+        if (v.t !== "dispatch") throw new ParseError("cannot call this value");
+        v = callDispatched(v.name, v.namespace, args, this.ctx);
+        continue;
+      }
       if (this.peek() !== ".") break;
       const next = this.s[this.i + 1] ?? "";
       if (!/[A-Za-z_]/.test(next)) break;
@@ -927,6 +939,7 @@ function canonical(v: Val): string {
   if (v.t === "list") return `l:${v.v.map(canonical).join("|")}`;
   if (v.t === "map") return `m:${v.v.map((entry) => `${entry.key}=${canonical(entry.value)}`).join("|")}`;
   if (v.t === "relation") return `r:${v.database}.${v.schema}.${v.identifier}`;
+  if (v.t === "dispatch") return `d:${v.namespace}.${v.name}`;
   if (v.t === "error") return `e:${v.v}`;
   return `s:${v.t === "str" ? v.v : v.v}`;
 }
@@ -1156,6 +1169,32 @@ function bindMacroArg(param: MacroDef["params"][number], args: { pos: Val[]; nam
   if (args.pos[index]) return args.pos[index];
   if (param.defaultSql) return evalSafe(param.defaultSql, ctx);
   return { t: "null" };
+}
+
+function dispatchedMacro(name: string, namespace: string, ctx: Ctx): MacroDef | undefined {
+  const prefixes = [namespace, ctx.projectName, ctx.settings.dialect, "default"].filter(Boolean);
+  const wanted = new Set<string>([name.toLowerCase()]);
+  for (const prefix of prefixes) {
+    wanted.add(`${prefix}__${name}`.toLowerCase());
+    wanted.add(`${prefix}_${name}`.toLowerCase());
+  }
+  const exact = ctx.macros.find((macro) => wanted.has(macro.name.toLowerCase()));
+  if (exact) return exact;
+  const tail = name.toLowerCase();
+  const suffix = ctx.macros.filter((macro) => {
+    const own = macro.name.toLowerCase();
+    return own.endsWith(`__${tail}`) || own.endsWith(`_${tail}`);
+  });
+  return suffix.length === 1 ? suffix[0] : undefined;
+}
+
+function callDispatched(name: string, namespace: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
+  const macro = dispatchedMacro(name, namespace, ctx);
+  if (!macro) {
+    warnOnce(ctx, `${mention("macro", name)} is not in this project.`);
+    return { t: "sql", v: `/* ${name} is not in this project */` };
+  }
+  return expandMacro(macro, args, ctx);
 }
 
 function expandMacro(macro: MacroDef, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
@@ -1391,6 +1430,12 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     }
     warnOnce(ctx, `${name}() uses the name as declared.`);
     return relationFromArgs(ctx, args);
+  }
+  if (fn === "adapter.dispatch") {
+    const name = valText(args.pos[0] ?? { t: "str", v: "" });
+    const namespace = valText(args.pos[1] ?? args.named.macro_namespace ?? { t: "str", v: "" });
+    if (!name) throw new ParseError("adapter.dispatch needs a macro name");
+    return { t: "dispatch", name, namespace };
   }
   if (fn === "adapter.quote") {
     return { t: "sql", v: quoteIdent(ctx.settings.dialect, valText(args.pos[0] ?? { t: "str", v: "" })) };

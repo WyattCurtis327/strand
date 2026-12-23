@@ -655,7 +655,7 @@ function settleLocation(value: string | null | undefined, issues: string[]): { t
 
 export function parseMacros(text: string): MacroDef[] {
   const found: MacroDef[] = [];
-  const re = /\{%\s*macro\s+([A-Za-z_][\w]*)\s*(?:\(([\s\S]*?)\))?\s*%\}([\s\S]*?)\{%\s*endmacro\s*%\}/gi;
+  const re = /\{%-?\s*macro\s+([A-Za-z_][\w]*)\s*(?:\(([\s\S]*?)\))?\s*-?%\}([\s\S]*?)\{%-?\s*endmacro\s*-?%\}/gi;
   for (const match of text.matchAll(re)) {
     found.push({ name: match[1], params: splitMacroParams(match[2] ?? ""), body: match[3] });
   }
@@ -698,7 +698,7 @@ function splitMacroParams(raw: string): { name: string; defaultSql?: string }[] 
 }
 
 function readDocBlocks(text: string, into: Map<string, string>) {
-  const re = /\{%\s*docs\s+([A-Za-z_][\w]*)\s*%\}([\s\S]*?)\{%\s*enddocs\s*%\}/gi;
+  const re = /\{%-?\s*docs\s+([A-Za-z_][\w]*)\s*-?%\}([\s\S]*?)\{%-?\s*enddocs\s*-?%\}/gi;
   for (const match of text.matchAll(re)) into.set(match[1], match[2].trim());
 }
 
