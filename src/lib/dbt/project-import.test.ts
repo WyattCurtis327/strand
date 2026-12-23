@@ -271,7 +271,17 @@ analysis-paths: [analyses]
       { path: "packages.yml", text: "packages:\n  - package: dbt-labs/dbt_utils\n" },
       { path: "models/staging/orders.sql", text: "select 1 as order_id\n" },
       { path: "snapshots/orders_snapshot.sql", text: "{% snapshot orders_snapshot %}select 1{% endsnapshot %}\n" },
-      { path: "seeds/status_codes.csv", text: "" },
+      { path: "seeds/status_codes.csv", text: "code,label\nok,ready\n" },
+      {
+        path: "seeds/_seeds.yml",
+        text: `seeds:
+  - name: status_codes
+    description: Status lookup.
+    columns:
+      - name: code
+        description: Short code.
+`,
+      },
       { path: "tests/orders_positive.sql", text: "select * from {{ ref('orders') }} where order_id < 0\n" },
       { path: "analyses/order_shape.sql", text: "select count(*) from {{ ref('orders') }}\n" },
       { path: "macros/keys.sql", text: "{% macro order_key(col) %}{{ col }}{% endmacro %}\n" },
@@ -291,6 +301,11 @@ analysis-paths: [analyses]
   assert.equal(loaded.project.macros?.some((macro) => macro.name === "order_key"), true);
   assert.deepEqual(loaded.project.layout?.seeds, ["seeds"]);
   assert.match(loaded.project.nodes?.find((node) => node.kind === "analysis")?.text ?? "", /count\(\*\)/);
+  const seed = loaded.project.nodes?.find((node) => node.kind === "seed");
+  assert.equal(seed?.description, "Status lookup.");
+  assert.equal(seed?.rows, 1);
+  assert.match(seed?.text ?? "", /ok,ready/);
+  assert.equal(seed?.columns?.[0]?.description, "Short code.");
 });
 
 test("readDirectory walks nested folders and skips package builds", async () => {

@@ -14,6 +14,7 @@ import {
 } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
+import { sameInspect, type Inspect } from "./resource-view";
 
 export function Rail({
   open,
@@ -22,6 +23,8 @@ export function Rail({
   wide,
   onToggleTall,
   onToggleWide,
+  inspect,
+  onInspect,
 }: {
   open: boolean;
   onClose: () => void;
@@ -29,6 +32,8 @@ export function Rail({
   wide: boolean;
   onToggleTall: () => void;
   onToggleWide: () => void;
+  inspect: Inspect | null;
+  onInspect: (item: Inspect | null) => void;
 }) {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
@@ -77,10 +82,15 @@ export function Rail({
   const [showVars, setShowVars] = useState(false);
   const [showEnv, setShowEnv] = useState(false);
   const [envDraft, setEnvDraft] = useState("");
-  const [openSource, setOpenSource] = useState<string | null>(null);
 
   function choose(name: string) {
     setSelected(name);
+    onInspect(null);
+    onClose();
+  }
+
+  function show(item: Inspect) {
+    onInspect(item);
     onClose();
   }
 
@@ -103,6 +113,7 @@ export function Rail({
       ...(keepPlace ? currentEnv.filter((row) => row.key && !known.has(row.key)) : []),
     ];
     loadProject(loaded.project, { database: loaded.database, schema: loaded.schema, env }, keepPlace);
+    onInspect(null);
     setLoadIssues(loaded.issues);
     const total = loaded.project.models.length;
     const withSql = loaded.project.models.filter((model) => !model.unloaded).length;
@@ -410,7 +421,7 @@ export function Rail({
           open={showStructure}
           onToggle={() => setShowStructure((value) => !value)}
         >
-          <StructureView project={project} onFilter={setQuery} onChoose={choose} />
+          <StructureView project={project} inspect={inspect} onFilter={setQuery} onChoose={choose} onInspect={show} />
         </PaneSection>
         <PaneSection
           title="Models"
@@ -487,31 +498,22 @@ export function Rail({
             <ul>
               {project.sources.map((source) => {
                 const key = `${source.source}.${source.table}`;
-                const open = openSource === key;
-                const described = (source.columns ?? []).filter((column) => column.description.trim());
+                const item: Inspect = { kind: "source", source: source.source, table: source.table };
+                const selected = sameInspect(inspect, item);
                 return (
                   <li key={key} className="border-b border-border last:border-b-0">
                     <div className="flex items-start gap-2">
                       <button
                         type="button"
-                        aria-expanded={open}
-                        onClick={() => setOpenSource(open ? null : key)}
-                        className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left"
+                        onClick={() => show(item)}
+                        className={cx("flex min-w-0 flex-1 items-start px-2 py-2 text-left", selected && "bg-surface-2")}
                       >
-                        <ChevronRight
-                          aria-hidden
-                          className={cx("mt-0.5 size-4 shrink-0 text-subtle transition-transform", open && "rotate-90")}
-                          strokeWidth={1.75}
-                        />
                         <span className="min-w-0">
                           <span className="block truncate font-mono text-sm text-fg">{key}</span>
                           <span className="block truncate text-sm text-subtle">
                             {source.database}.{source.schema}
                             {source.identifier ? `.${source.identifier}` : ""}
                           </span>
-                          {!open && source.description ? (
-                            <span className="mt-1 block text-pretty text-sm leading-relaxed text-muted">{source.description}</span>
-                          ) : null}
                         </span>
                       </button>
                       {!readOnly ? (
@@ -520,26 +522,6 @@ export function Rail({
                         </Button>
                       ) : null}
                     </div>
-                    {open ? (
-                      <div className="space-y-2 px-8 pb-3">
-                        {source.description ? <p className="text-pretty text-sm leading-relaxed text-muted">{source.description}</p> : null}
-                        {source.loadedAt ? <p className="text-sm text-subtle">Loaded at {source.loadedAt}.</p> : null}
-                        {source.freshness ? <p className="text-sm text-subtle">{source.freshness}.</p> : null}
-                        {described.length ? (
-                          <ul className="space-y-1">
-                            {described.map((column) => (
-                              <li key={column.name} className="text-sm">
-                                <span className="font-mono text-fg">{column.name}</span>
-                                <span className="text-muted"> {column.description}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
-                        {!source.description && !source.loadedAt && !source.freshness && !described.length ? (
-                          <p className="text-sm text-subtle">No description in the source YAML.</p>
-                        ) : null}
-                      </div>
-                    ) : null}
                   </li>
                 );
               })}
@@ -705,7 +687,13 @@ export function Rail({
             Upload SQL
           </Button>
         ) : null}
-        <Button className="flex-1" onClick={reset}>
+        <Button
+          className="flex-1"
+          onClick={() => {
+            onInspect(null);
+            reset();
+          }}
+        >
           Reset sample
         </Button>
       </div>
@@ -719,19 +707,9 @@ type StructureRow = {
   detail: string;
   filter?: string;
   choose?: string;
-  info?: string;
+  inspect?: Inspect;
   children?: StructureRow[];
 };
-
-function describedLines(description: string, columns?: { name: string; description: string }[]): string {
-  const lines: string[] = [];
-  const text = description.trim();
-  if (text && text !== "SQL was not loaded.") lines.push(text);
-  for (const column of columns ?? []) {
-    if (column.description.trim()) lines.push(`${column.name} — ${column.description.trim()}`);
-  }
-  return lines.join("\n");
-}
 
 function macroLabel(macro: NonNullable<Project["macros"]>[number]): string {
   const args = macro.params
@@ -770,12 +748,12 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
   }
   const listed = (kind: string): StructureRow[] =>
     (nodes.get(kind) ?? []).map((node) =>
-      kind === "analysis"
+      kind === "analysis" || kind === "seed"
         ? {
             key: node.path,
             label: node.name,
             detail: "",
-            info: [node.path, node.text?.trim() || "SQL was not loaded. Reload the project to read analyses."].join("\n\n"),
+            inspect: kind === "seed" ? { kind: "seed", path: node.path } : { kind: "analysis", path: node.path },
           }
         : { key: node.path, label: node.path, detail: "" },
     );
@@ -799,7 +777,6 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
               label: model.name,
               detail: model.unloaded ? "not loaded" : "",
               choose: model.name,
-              info: describedLines(model.description, model.columns) || (model.unloaded ? "SQL was not loaded." : ""),
             })),
         })),
     },
@@ -820,7 +797,7 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
               key: macro.name,
               label: macroLabel(macro),
               detail: "",
-              info: macro.body.trim() || "This macro has an empty body.",
+              inspect: { kind: "macro", name: macro.name, ...(macro.package ? { package: macro.package } : {}) },
             })),
         })),
     },
@@ -837,25 +814,12 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
           children: tables
             .slice()
             .sort((a, b) => a.table.localeCompare(b.table))
-            .map((source) => {
-              const place = [source.database, source.schema, source.identifier || source.table].filter(Boolean).join(".");
-              const extra = [
-                place,
-                source.loadedAt ? `Loaded at ${source.loadedAt}.` : "",
-                source.freshness ? `${source.freshness}.` : "",
-                source.meta && Object.keys(source.meta).length
-                  ? `meta: ${Object.entries(source.meta)
-                      .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(", ") : String(value)}`)
-                      .join("; ")}`
-                  : "",
-              ].filter(Boolean);
-              return {
-                key: source.table,
-                label: source.table,
-                detail: "",
-                info: [describedLines(source.description, source.columns), ...extra].filter(Boolean).join("\n"),
-              };
-            }),
+            .map((source) => ({
+              key: source.table,
+              label: source.table,
+              detail: "",
+              inspect: { kind: "source", source: source.source, table: source.table },
+            })),
         })),
     },
     { id: "snapshots", label: "snapshots", hint: hint("snapshots"), rows: listed("snapshot") },
@@ -870,7 +834,7 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
         key: doc.name,
         label: doc.name,
         detail: "",
-        info: doc.body.trim() || "This doc block has no text.",
+        inspect: { kind: "doc", name: doc.name },
       })),
     },
     {
@@ -893,23 +857,28 @@ function StructureBranch({
   rows,
   path,
   open,
+  active,
   onToggle,
   onFilter,
   onChoose,
+  onInspect,
 }: {
   rows: StructureRow[];
   path: string;
   open: Set<string>;
+  active: Inspect | null;
   onToggle: (id: string) => void;
   onFilter: (folder: string) => void;
   onChoose: (name: string) => void;
+  onInspect: (item: Inspect) => void;
 }) {
   return (
     <ul>
       {rows.map((row) => {
         const id = `${path}/${row.key}`;
         const expanded = open.has(id);
-        const canOpen = Boolean(row.info || row.children?.length);
+        const canOpen = Boolean(row.children?.length);
+        const selected = row.inspect ? sameInspect(active, row.inspect) : false;
         return (
           <li key={id}>
             <div className="flex min-w-0 items-start gap-1">
@@ -926,28 +895,37 @@ function StructureBranch({
               ) : (
                 <span className="mt-1.5 w-4 shrink-0" />
               )}
-              {row.choose || row.filter ? (
-                <button
-                  type="button"
-                  onClick={() => (row.choose ? onChoose(row.choose) : onFilter(row.filter ?? ""))}
-                  className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-1 py-1 text-left hover:bg-surface-2"
-                >
-                  <span className="truncate font-mono text-sm text-fg">{row.label}</span>
-                  {row.detail ? <span className="ml-auto shrink-0 text-sm text-subtle">{row.detail}</span> : null}
-                </button>
-              ) : (
-                <button type="button" onClick={() => canOpen && onToggle(id)} className="flex min-w-0 flex-1 items-center gap-2 px-1 py-1 text-left">
-                  <span className="truncate font-mono text-sm text-muted">{row.label}</span>
-                  {row.detail ? <span className="ml-auto shrink-0 text-sm text-subtle">{row.detail}</span> : null}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (row.choose) onChoose(row.choose);
+                  else if (row.inspect) onInspect(row.inspect);
+                  else if (row.filter) onFilter(row.filter);
+                  else if (canOpen) onToggle(id);
+                }}
+                className={cx(
+                  "flex min-w-0 flex-1 items-center gap-2 rounded-sm px-1 py-1 text-left",
+                  selected ? "bg-surface-2" : "hover:bg-surface-2",
+                )}
+              >
+                <span className={cx("truncate font-mono text-sm", row.inspect || row.choose || row.filter ? "text-fg" : "text-muted")}>
+                  {row.label}
+                </span>
+                {row.detail ? <span className="ml-auto shrink-0 text-sm text-subtle">{row.detail}</span> : null}
+              </button>
             </div>
-            {expanded && row.info ? (
-              <div className="mb-2 ml-5 max-h-48 overflow-auto whitespace-pre-wrap pr-2 text-sm leading-relaxed text-muted">{row.info}</div>
-            ) : null}
             {expanded && row.children?.length ? (
               <div className="ml-4 border-l border-border pl-2">
-                <StructureBranch rows={row.children} path={id} open={open} onToggle={onToggle} onFilter={onFilter} onChoose={onChoose} />
+                <StructureBranch
+                  rows={row.children}
+                  path={id}
+                  open={open}
+                  active={active}
+                  onToggle={onToggle}
+                  onFilter={onFilter}
+                  onChoose={onChoose}
+                  onInspect={onInspect}
+                />
               </div>
             ) : null}
           </li>
@@ -959,12 +937,16 @@ function StructureBranch({
 
 function StructureView({
   project,
+  inspect,
   onFilter,
   onChoose,
+  onInspect,
 }: {
   project: Project;
+  inspect: Inspect | null;
   onFilter: (folder: string) => void;
   onChoose: (name: string) => void;
+  onInspect: (item: Inspect) => void;
 }) {
   const groups = useMemo(() => structureGroups(project), [project]);
   const [open, setOpen] = useState<Set<string>>(() => new Set());
@@ -999,7 +981,16 @@ function StructureView({
             </button>
             {expanded ? (
               <div className="pb-2 pl-5">
-                <StructureBranch rows={group.rows} path={group.id} open={open} onToggle={toggle} onFilter={onFilter} onChoose={onChoose} />
+                <StructureBranch
+                  rows={group.rows}
+                  path={group.id}
+                  open={open}
+                  active={inspect}
+                  onToggle={toggle}
+                  onFilter={onFilter}
+                  onChoose={onChoose}
+                  onInspect={onInspect}
+                />
               </div>
             ) : null}
           </li>

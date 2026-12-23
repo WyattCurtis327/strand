@@ -257,6 +257,17 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
         }
       }
     }
+    if (Array.isArray(root.seeds)) {
+      for (const seed of root.seeds) {
+        const block = asRecord(seed);
+        if (!block || typeof block.name !== "string") continue;
+        const columns = columnDocs(block.columns);
+        models.set(`seed:${block.name}`, {
+          description: typeof block.description === "string" ? block.description.trim() : "",
+          columns,
+        });
+      }
+    }
     if (Array.isArray(root.models)) {
       for (const model of root.models) {
         const block = asRecord(model);
@@ -326,6 +337,18 @@ function inPaths(path: string, roots: string[]): boolean {
   });
 }
 
+function previewText(text: string): { text: string; rows: number } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim());
+  const rows = Math.max(0, lines.length - 1);
+  const limit = 8_000;
+  if (trimmed.length <= limit) return { text: trimmed, rows };
+  const cut = trimmed.slice(0, limit);
+  const line = cut.lastIndexOf("\n");
+  return { text: `${(line > 200 ? cut.slice(0, line) : cut).trimEnd()}\n… truncated`, rows };
+}
+
 function resourceKind(rel: string, spec: Spec): "model" | "snapshot" | "macro" | "seed" | "test" | "analysis" | "other" {
   if (/\.csv$/i.test(rel) && inPaths(rel, spec.seedPaths)) return "seed";
   if (/\.sql$/i.test(rel) && inPaths(rel, spec.snapshotPaths)) return "snapshot";
@@ -377,7 +400,7 @@ export function projectFromFiles(
   for (const file of relevant) {
     const rel = relative(file.path, root);
     if (!/\.ya?ml$/i.test(rel) || /dbt_project\.ya?ml$/i.test(rel) || /packages\.ya?ml$/i.test(rel)) continue;
-    if (!inPaths(rel, docPaths)) continue;
+    if (!inPaths(rel, [...docPaths, ...spec.seedPaths])) continue;
     const docs = readSchemaDocs(file.text);
     sources.push(...docs.sources);
     for (const [name, model] of docs.models) described.set(name, model);
@@ -492,11 +515,18 @@ export function projectFromFiles(
     const kind = resourceKind(rel, spec);
     if (kind !== "snapshot" && kind !== "seed" && kind !== "test" && kind !== "analysis") continue;
     const stem = rel.split("/").pop()?.replace(/\.(sql|csv)$/i, "") || rel;
+    const seedDoc = kind === "seed" ? described.get(`seed:${stem}`) : undefined;
+    const preview = kind === "seed" || kind === "analysis" ? previewText(file.text) : null;
     nodes.push({
       kind,
       name: stem,
       path: rel,
-      ...(kind === "analysis" && file.text.trim() ? { text: file.text } : {}),
+      ...(preview?.text ? { text: preview.text } : {}),
+      ...(preview && kind === "seed" ? { rows: preview.rows } : {}),
+      ...(seedDoc?.description ? { description: fillDoc(seedDoc.description, docBodies) } : {}),
+      ...(seedDoc?.columns?.length
+        ? { columns: seedDoc.columns.map((column) => ({ ...column, description: fillDoc(column.description, docBodies) })) }
+        : {}),
     });
   }
   nodes.sort((a, b) => a.path.localeCompare(b.path));
@@ -785,6 +815,13 @@ export async function loadGithubProject(
       if (/packages\.ya?ml$/i.test(rel) || /\.md$/i.test(rel) || packageMacroPath(path)) return true;
       return /\.(sql|ya?ml)$/i.test(rel) && inPaths(rel, keep);
     });
+  const seedPaths = spec?.seedPaths ?? ["seeds"];
+  for (const item of tree) {
+    if (item.type !== "blob" || !item.path || (item.size ?? 0) > MAX_BYTES || item.path === projectPath) continue;
+    if (!underRoot(item.path, root)) continue;
+    const rel = relative(item.path, root);
+    if (inPaths(rel, seedPaths) && /\.(csv|ya?ml|md)$/i.test(rel)) fetchPaths.push(item.path);
+  }
   const files: TextFile[] = [...seed];
   let cursor = 0;
   let fetched = seed.length;
@@ -803,7 +840,6 @@ export async function loadGithubProject(
   }
   await Promise.all(Array.from({ length: Math.min(6, fetchPaths.length) }, () => worker()));
   const have = new Set(files.map((file) => file.path));
-  const seedPaths = spec?.seedPaths ?? ["seeds"];
   const testPaths = spec?.testPaths ?? ["tests"];
   const analysisPaths = spec?.analysisPaths ?? ["analyses"];
   for (const item of tree) {
@@ -852,7 +888,9 @@ export async function readDirectory(
     }
     const path = prefix ? `${prefix}/${name}` : name;
     if (/\.csv$/i.test(path)) {
-      out.push({ path, text: "" });
+      if (!keepLoadedFile(path)) continue;
+      const file = await child.getFile?.();
+      out.push({ path, text: file && file.size <= MAX_BYTES ? await file.text() : "" });
       onProgress?.({
         done: out.length,
         total: 0,
@@ -881,7 +919,7 @@ export async function readChosenFiles(list: FileList, onProgress?: (progress: Lo
     const file = files[index];
     const named = file as File & { webkitRelativePath?: string };
     const path = named.webkitRelativePath || file.name;
-    if (/\.csv$/i.test(path)) out.push({ path, text: "" });
+    if (/\.csv$/i.test(path)) out.push({ path, text: file.size <= MAX_BYTES ? await file.text() : "" });
     else if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES) out.push({ path, text: await file.text() });
     onProgress?.({
       done: index + 1,

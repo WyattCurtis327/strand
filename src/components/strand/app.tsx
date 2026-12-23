@@ -5,6 +5,7 @@ import { CompileView } from "./compile-view";
 import { DocsView } from "./docs-view";
 import { LineageView } from "./lineage-view";
 import { Rail } from "./rail";
+import { ResourceView, type Inspect } from "./resource-view";
 import { Button, controlClass, cx } from "./ui";
 
 const TABS: { id: TabId; label: string }[] = [
@@ -27,6 +28,7 @@ export function StrandApp() {
   const [modelsOpen, setModelsOpen] = useState(false);
   const [tallRail, setTallRail] = useState(false);
   const [wideRail, setWideRail] = useState(false);
+  const [inspect, setInspect] = useState<Inspect | null>(null);
 
   useEffect(() => {
     void Promise.resolve(useStrand.persist.rehydrate()).finally(() => setHydrated(true));
@@ -82,14 +84,17 @@ export function StrandApp() {
         </div>
         <div className="mt-3 flex gap-1 overflow-x-auto px-2" role="tablist" aria-label="Workspace">
           {TABS.map((item) => {
-            const active = tab === item.id;
+            const active = !inspect && tab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setInspect(null);
+                  setTab(item.id);
+                }}
                 className={cx(
                   "h-11 shrink-0 rounded-sm px-3 text-sm font-medium",
                   active ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
@@ -191,11 +196,14 @@ export function StrandApp() {
         onToggleTall={() => setTallRail((value) => !value)}
         onToggleWide={() => setWideRail((value) => !value)}
         onClose={() => setModelsOpen(false)}
+        inspect={inspect}
+        onInspect={setInspect}
       />
       <main className="min-h-0 min-w-0 overflow-auto md:col-start-2 md:row-start-2">
-          {tab === "compile" ? <CompileView /> : null}
-          {tab === "lineage" ? <LineageView /> : null}
-          {tab === "docs" ? <DocsView /> : null}
+          {inspect ? <ResourceView item={inspect} /> : null}
+          {!inspect && tab === "compile" ? <CompileView /> : null}
+          {!inspect && tab === "lineage" ? <LineageView /> : null}
+          {!inspect && tab === "docs" ? <DocsView /> : null}
         </main>
     </div>
   );
