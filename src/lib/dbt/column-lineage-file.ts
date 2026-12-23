@@ -4,11 +4,11 @@ import type { ColumnEdge } from "./compile.ts";
 
 export type LineageFile = { path: string; bytes: ArrayBuffer };
 
-const NODE_FIELDS = ["to_node_unique_id", "unique_id", "node_unique_id", "model_unique_id", "output_unique_id", "resource_unique_id", "node_id"];
-const COLUMN_FIELDS = ["to_column_name", "column_name", "column", "output_column", "output_column_name", "name"];
-const PARENT_NODE_FIELDS = ["from_node_unique_id", "parent_unique_id", "input_unique_id", "source_unique_id", "depends_on_unique_id", "upstream_unique_id", "parent_node_unique_id"];
+const NODE_FIELDS = ["to_node_unique_id", "child_node_unique_id", "unique_id", "node_unique_id", "model_unique_id", "output_unique_id", "resource_unique_id", "node_id"];
+const COLUMN_FIELDS = ["to_column_name", "child_column_name", "column_name", "column", "output_column", "output_column_name", "name"];
+const PARENT_NODE_FIELDS = ["from_node_unique_id", "parent_node_unique_id", "parent_unique_id", "input_unique_id", "source_unique_id", "depends_on_unique_id", "upstream_unique_id"];
 const PARENT_COLUMN_FIELDS = ["from_column_name", "parent_column_name", "parent_column", "input_column_name", "input_column", "source_column_name", "source_column", "upstream_column_name"];
-const VIA_FIELDS = ["lineage_kind", "relationship", "transformation_type", "lineage_type", "change_type", "transform_type", "dependency_type"];
+const VIA_FIELDS = ["lineage_kind", "evolution", "relationship", "transformation_type", "lineage_type", "change_type", "transform_type", "dependency_type"];
 const PARENT_LIST_FIELDS = ["parent_columns", "parents", "input_columns", "inputs", "upstream_columns"];
 
 export function isColumnLineageParquet(path: string): boolean {
@@ -26,18 +26,21 @@ function field(row: Record<string, unknown>, names: string[]): unknown {
 
 function text(value: unknown): string {
   if (typeof value === "string") return value.trim();
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (value instanceof Uint8Array) return new TextDecoder().decode(value).trim();
   return "";
 }
 
 function nodeOf(unique: string): { id: string; kind: "model" | "source" } | null {
   const parts = unique.split(".").filter(Boolean);
   if (!parts.length) return null;
-  if (parts[0] === "source" && parts.length >= 4) {
-    return { id: `source:${parts[2]}.${parts.slice(3).join(".")}`, kind: "source" };
+  if (parts[0] === "source") {
+    if (parts.length >= 4) return { id: `source:${parts[2]}.${parts.slice(3).join(".")}`, kind: "source" };
+    if (parts.length === 3) return { id: `source:${parts[1]}.${parts[2]}`, kind: "source" };
   }
-  if (parts.length === 1) return { id: parts[0], kind: "model" };
-  return { id: parts[parts.length - 1] ?? unique, kind: "model" };
+  let name = parts[parts.length - 1] ?? unique;
+  if (/^v\d+$/i.test(name) && parts.length >= 3) name = parts[parts.length - 2] ?? name;
+  return { id: name, kind: "model" };
 }
 
 function viaOf(raw: string, column: string, parentColumn: string): ColumnEdge["via"] {

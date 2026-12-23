@@ -13,7 +13,8 @@ const VIA: Record<ColumnVia, string> = {
 };
 
 function viaLabel(step: ColumnStep): string {
-  if (step.via === "here" && !step.expression) return "not named in the compiled select";
+  if (step.kind === "source") return "source column";
+  if (step.via === "here" && !step.expression) return "defined in this model";
   return VIA[step.via];
 }
 

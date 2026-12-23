@@ -3,6 +3,25 @@ import test from "node:test";
 import { columnLineage } from "./columns.ts";
 import { DEFAULT_SETTINGS, sampleProject } from "./sample.ts";
 
+test("a model missing from the column_lineage file still uses the SQL path", () => {
+  const project = sampleProject();
+  project.columnEdges = [
+    {
+      node: "other_model",
+      column: "lead_guid",
+      parent: "stg_orders",
+      parentColumn: "status",
+      via: "direct",
+      parentKind: "model",
+    },
+  ];
+  const trace = columnLineage(project, DEFAULT_SETTINGS, "fct_order_lines", "order_status");
+  assert.deepEqual(
+    trace.paths[0]?.map((step) => `${step.label}.${step.column}`),
+    ["erp.orders.status", "stg_orders.status", "int_order_payments.status", "fct_order_lines.order_status"],
+  );
+});
+
 test("a renamed column follows the source through staging", () => {
   const trace = columnLineage(sampleProject(), DEFAULT_SETTINGS, "fct_order_lines", "order_status");
   const path = trace.paths[0]?.map((step) => `${step.label}.${step.column}`);

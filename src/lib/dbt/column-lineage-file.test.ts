@@ -43,6 +43,36 @@ test("dbt column_lineage rows use to_ and from_ columns", () => {
   assert.equal(edges[1]?.via, "rename");
 });
 
+test("versioned model ids and the info-schema parent/child columns resolve", () => {
+  const versioned = edgesFromRows([
+    {
+      to_node_unique_id: "model.dbt_prism_pilot.slv_conf_lead.v2",
+      to_column_name: "lead_guid",
+      from_node_unique_id: "source.raw.leads",
+      from_column_name: "lead_guid",
+      lineage_kind: "identity",
+    },
+  ]);
+  assert.equal(versioned.edges[0]?.node, "slv_conf_lead");
+  assert.equal(versioned.edges[0]?.parent, "source:raw.leads");
+  assert.equal(versioned.edges[0]?.via, "direct");
+
+  const info = edgesFromRows([
+    {
+      child_node_unique_id: "model.prism.fct_orders",
+      child_column_name: "amount",
+      parent_node_unique_id: "model.prism.stg_orders",
+      parent_column_name: "order_amount",
+      evolution: "renamed",
+    },
+  ]);
+  assert.equal(info.mapped, true);
+  assert.equal(info.edges[0]?.node, "fct_orders");
+  assert.equal(info.edges[0]?.parent, "stg_orders");
+  assert.equal(info.edges[0]?.parentColumn, "order_amount");
+  assert.equal(info.edges[0]?.via, "rename");
+});
+
 test("flat dbt column lineage rows become edges", () => {
   const { edges, mapped } = edgesFromRows([
     {

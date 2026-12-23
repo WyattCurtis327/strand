@@ -1,4 +1,4 @@
-import { compileModel, extractConfig, type CompileSettings, type Project } from "./compile.ts";
+import { compileModel, extractConfig, type ColumnEdge, type CompileSettings, type Project } from "./compile.ts";
 
 export type ColumnVia = "direct" | "rename" | "expression" | "star" | "here";
 
@@ -623,24 +623,39 @@ function labelOf(id: string): string {
   return id;
 }
 
-function recordedLineage(project: Project, model: string, column: string | null): ColumnTrace {
+function recordedLineage(project: Project, model: string, column: string | null): ColumnTrace | null {
   const edges = project.columnEdges ?? [];
+  const keyOf = (id: string, name: string) => `${id.toLowerCase()}\0${name.toLowerCase()}`;
+  const byNode = new Map<string, ColumnEdge[]>();
+  const byParent = new Map<string, ColumnEdge[]>();
+  for (const edge of edges) {
+    const nodeKey = keyOf(edge.node, edge.column);
+    const list = byNode.get(nodeKey);
+    if (list) list.push(edge);
+    else byNode.set(nodeKey, [edge]);
+    if (!edge.parent) continue;
+    const parentKey = keyOf(edge.parent, edge.parentColumn);
+    const kids = byParent.get(parentKey);
+    if (kids) kids.push(edge);
+    else byParent.set(parentKey, [edge]);
+  }
+  const modelKey = model.toLowerCase();
   const columns: string[] = [];
   for (const edge of edges) {
-    if (edge.node.toLowerCase() !== model.toLowerCase()) continue;
+    if (edge.node.toLowerCase() !== modelKey) continue;
     if (!columns.some((name) => same(name, edge.column))) columns.push(edge.column);
   }
+  if (column ? !byNode.has(keyOf(model, column)) : columns.length === 0) return null;
   for (const name of project.models.find((item) => item.name === model)?.columns?.map((item) => item.name) ?? []) {
     if (!columns.some((item) => same(item, name))) columns.push(name);
   }
   if (!column) return { columns, paths: [], downstream: [] };
 
-  const parentsOf = (id: string, name: string) =>
-    edges.filter((edge) => edge.node.toLowerCase() === id.toLowerCase() && same(edge.column, name) && edge.parent);
+  const parentsOf = (id: string, name: string) => (byNode.get(keyOf(id, name)) ?? []).filter((edge) => edge.parent);
   const walk = (id: string, name: string, guard: Set<string>): ColumnStep[][] => {
-    const key = `${id}.${name.toLowerCase()}`;
-    if (!id || guard.has(key) || guard.size > 12) return [];
-    const parents = parentsOf(id, name);
+    const key = keyOf(id, name);
+    if (!id || guard.has(key) || guard.size > 24) return [];
+    const parents = parentsOf(id, name).slice(0, 6);
     const via = viaOfHits(parents);
     const step: ColumnStep = {
       id,
@@ -653,15 +668,17 @@ function recordedLineage(project: Project, model: string, column: string | null)
     if (!parents.length) return [[step]];
     const next = new Set(guard);
     next.add(key);
-    const paths = parents.flatMap((edge) => walk(edge.parent, edge.parentColumn, next).map((path) => [...path, { ...step, via: parents.length > 1 ? via : edge.via }]));
+    let paths = parents.flatMap((edge) =>
+      walk(edge.parent, edge.parentColumn, next).map((path) => [...path, { ...step, via: parents.length > 1 ? via : edge.via }]),
+    );
+    if (paths.length > 8) paths = paths.slice(0, 8);
     return paths.length ? paths : [[step]];
   };
 
   const downstream: ColumnStep[] = [];
   const seen = new Set<string>();
-  for (const edge of edges) {
-    if (edge.parent.toLowerCase() !== model.toLowerCase() || !same(edge.parentColumn, column)) continue;
-    const key = `${edge.node}.${edge.column}`;
+  for (const edge of byParent.get(keyOf(model, column)) ?? []) {
+    const key = keyOf(edge.node, edge.column);
     if (seen.has(key)) continue;
     seen.add(key);
     downstream.push({
@@ -672,12 +689,16 @@ function recordedLineage(project: Project, model: string, column: string | null)
       via: edge.via,
       kind: "model",
     });
+    if (downstream.length >= 30) break;
   }
   return { columns, paths: walk(model, column, new Set()), downstream };
 }
 
 export function columnLineage(project: Project, settings: CompileSettings, model: string, column: string | null): ColumnTrace {
-  if (project.columnEdges?.length) return recordedLineage(project, model, column);
+  if (project.columnEdges?.length) {
+    const recorded = recordedLineage(project, model, column);
+    if (recorded) return recorded;
+  }
   const cache = new Map<string, string>();
   const ctx: ResolveCtx = { settings, cache, lists: new Map(), nodes: relationIndex(project, settings) };
   const sql = compiledSql(project, settings, model, cache);
