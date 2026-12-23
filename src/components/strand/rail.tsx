@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
@@ -126,9 +127,11 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
             onClick={() => setProjectOpen((value) => !value)}
             className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-sm px-1 text-left text-muted hover:text-fg"
           >
-            <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", projectOpen && "rotate-90")}>
-              ›
-            </span>
+            <ChevronRight
+              aria-hidden
+              className={cx("size-4 shrink-0 text-subtle transition-transform", projectOpen && "rotate-90")}
+              strokeWidth={1.75}
+            />
             <span className="shrink-0 text-sm">Project</span>
             {projectOpen ? null : <span className="truncate font-mono text-sm text-fg">{project.name}</span>}
           </button>
@@ -155,9 +158,11 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
           onClick={() => setReferenceOpen((value) => !value)}
           className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-muted hover:text-fg"
         >
-          <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", referenceOpen && "rotate-90")}>
-            ›
-          </span>
+          <ChevronRight
+            aria-hidden
+            className={cx("size-4 shrink-0 text-subtle transition-transform", referenceOpen && "rotate-90")}
+            strokeWidth={1.75}
+          />
           <span className="shrink-0 text-sm">Reference a dbt project</span>
           {referenceOpen || !project.reference ? null : (
             <span className="truncate font-mono text-sm text-fg">{project.reference.label}</span>
@@ -575,9 +580,11 @@ function ModelBranch({
               onClick={() => onToggle(folder.path)}
               className="flex min-h-11 w-full items-center gap-2 rounded-sm px-2 text-left text-muted hover:bg-surface-2 hover:text-fg"
             >
-              <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", expanded && "rotate-90")}>
-                ›
-              </span>
+              <ChevronRight
+                aria-hidden
+                className={cx("size-4 shrink-0 text-subtle transition-transform", expanded && "rotate-90")}
+                strokeWidth={1.75}
+              />
               <span className="truncate text-sm">{folder.name}</span>
               <span className="ml-auto shrink-0 text-sm text-subtle">{modelCount(folder)}</span>
             </button>
