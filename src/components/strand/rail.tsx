@@ -282,7 +282,13 @@ export function Rail({
         ) : null}
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
-        <PaneSection title="Models" count={project.models.length} open={showModels} onToggle={() => setShowModels((value) => !value)} className="min-h-0 flex-1">
+        <PaneSection
+          title="Models"
+          count={project.models.length}
+          open={showModels}
+          onToggle={() => setShowModels((value) => !value)}
+          className={showModels ? "min-h-0 flex-1" : undefined}
+        >
           <div className="min-h-0 flex-1 overflow-auto px-3 pb-3">
             <label className="block px-1">
               <span className="sr-only">Search models</span>
