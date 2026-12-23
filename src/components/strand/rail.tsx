@@ -1,7 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, UnfoldHorizontal, UnfoldVertical } from "lucide-react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
-import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
+import {
+  directoryPermission,
+  loadGithubProject,
+  projectFromFiles,
+  readChosenFiles,
+  readDirectory,
+  recalledDirectory,
+  rememberDirectory,
+  type DirectoryEntry,
+  type LoadProgress,
+} from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
 
@@ -50,6 +60,9 @@ export function Rail({
   const [loadStatus, setLoadStatus] = useState<string | null>(null);
   const [loadIssues, setLoadIssues] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<LoadProgress | null>(null);
+  const progressAt = useRef(0);
+  const keepOnLoad = useRef(false);
   const needle = query.trim().toLowerCase();
   const models = project.models.filter((model) => {
     if (!needle) return true;
@@ -70,12 +83,25 @@ export function Rail({
     onClose();
   }
 
-  function applyLoaded(loaded: Awaited<ReturnType<typeof loadGithubProject>>) {
-    loadProject(loaded.project, {
-      database: loaded.database,
-      schema: loaded.schema,
-      env: loaded.envKeys.map((key) => ({ key, value: "" })),
-    });
+  function report(next: LoadProgress) {
+    const now = Date.now();
+    const finished = next.total > 0 && next.done >= next.total;
+    if (!finished && now - progressAt.current < 80) return;
+    progressAt.current = now;
+    setProgress(next);
+  }
+
+  function applyLoaded(loaded: Awaited<ReturnType<typeof loadGithubProject>>, keepPlace = false) {
+    const currentEnv = settings.env ?? [];
+    const known = new Set(loaded.envKeys);
+    const env = [
+      ...loaded.envKeys.map((key) => ({
+        key,
+        value: currentEnv.find((row) => row.key === key)?.value ?? "",
+      })),
+      ...(keepPlace ? currentEnv.filter((row) => row.key && !known.has(row.key)) : []),
+    ];
+    loadProject(loaded.project, { database: loaded.database, schema: loaded.schema, env }, keepPlace);
     setLoadIssues(loaded.issues);
     const total = loaded.project.models.length;
     const withSql = loaded.project.models.filter((model) => !model.unloaded).length;
@@ -91,34 +117,41 @@ export function Rail({
     setLoading(true);
     setLoadStatus(null);
     setLoadIssues([]);
+    setProgress({ done: 0, total: list.length, label: `Reading 0 of ${list.length}…` });
+    const keepPlace = keepOnLoad.current;
+    keepOnLoad.current = false;
     try {
-      const files = await readChosenFiles(list);
+      const files = await readChosenFiles(list, report);
       const first = [...list].find((file) => (file as File & { webkitRelativePath?: string }).webkitRelativePath);
       const root = (first as File & { webkitRelativePath?: string } | undefined)?.webkitRelativePath?.split("/")[0];
-      finishFolder(files, root || "Local folder");
+      await finishFolder(files, root || "Local folder", undefined, keepPlace);
     } catch (error) {
       setLoadStatus(error instanceof Error ? error.message : "Could not read that folder.");
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   }
 
-  function finishFolder(files: { path: string; text: string }[], label: string) {
-    const loaded = projectFromFiles(files, { kind: "folder", label });
+  async function finishFolder(files: { path: string; text: string }[], label: string, handleId?: string, keepPlace = false) {
+    report({ done: files.length, total: Math.max(files.length, 1), label: "Reading the project…" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const loaded = projectFromFiles(files, { kind: "folder", label, ...(handleId ? { handleId } : {}) });
     if (!loaded.project.models.length && !loaded.project.sources.length) {
       setLoadIssues(loaded.issues);
       setLoadStatus(loaded.issues[0] ?? "No dbt project was found in that folder.");
       return;
     }
-    applyLoaded(loaded);
+    applyLoaded(loaded, keepPlace);
   }
 
-  async function chooseFolder() {
+  async function chooseFolder(keepPlace = false) {
     const picker = (
       window as Window & {
         showDirectoryPicker?: (options?: { mode?: "read" }) => Promise<FileSystemDirectoryHandle>;
       }
     ).showDirectoryPicker;
+    keepOnLoad.current = keepPlace;
     if (typeof picker !== "function") {
       folderRef.current?.click();
       return;
@@ -127,21 +160,71 @@ export function Rail({
     try {
       handle = await picker({ mode: "read" });
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (error instanceof DOMException && error.name === "AbortError") {
+        keepOnLoad.current = false;
+        return;
+      }
       folderRef.current?.click();
       return;
     }
+    keepOnLoad.current = false;
     setLoading(true);
     setLoadStatus(null);
     setLoadIssues([]);
+    setProgress({ done: 0, total: 0, label: "Reading the folder…" });
     try {
-      const files = await readDirectory(handle as unknown as DirectoryEntry, handle.name);
-      finishFolder(files, handle.name);
+      const files = await readDirectory(handle as unknown as DirectoryEntry, handle.name, [], report);
+      const handleId = await rememberDirectory(handle).catch(() => undefined);
+      await finishFolder(files, handle.name, handleId, keepPlace);
     } catch (error) {
       setLoadStatus(error instanceof Error ? error.message : "Could not read that folder.");
     } finally {
       setLoading(false);
+      setProgress(null);
     }
+  }
+
+  async function reloadProject() {
+    const reference = project.reference;
+    if (!reference || reference.kind === "sample" || loading) return;
+    if (reference.kind === "github") {
+      if (!reference.href) {
+        setLoadStatus("Load the repository again. Strand does not have its URL.");
+        return;
+      }
+      setLoading(true);
+      setLoadStatus(null);
+      setLoadIssues([]);
+      setProgress({ done: 0, total: 0, label: "Looking up the repository…" });
+      try {
+        applyLoaded(await loadGithubProject(reference.href, "", report), true);
+      } catch (error) {
+        setLoadStatus(error instanceof Error ? error.message : "Could not reload that repository.");
+      } finally {
+        setLoading(false);
+        setProgress(null);
+      }
+      return;
+    }
+    const handle = reference.handleId ? await recalledDirectory().catch(() => null) : null;
+    if (handle && (await directoryPermission(handle).catch(() => false))) {
+      setLoading(true);
+      setLoadStatus(null);
+      setLoadIssues([]);
+      setProgress({ done: 0, total: 0, label: "Reading the folder…" });
+      try {
+        const files = await readDirectory(handle as unknown as DirectoryEntry, handle.name, [], report);
+        await finishFolder(files, handle.name, reference.handleId, true);
+      } catch (error) {
+        setLoadStatus(error instanceof Error ? error.message : "Could not reload that folder.");
+      } finally {
+        setLoading(false);
+        setProgress(null);
+      }
+      return;
+    }
+    setLoadStatus("Choose the project folder to reload it.");
+    await chooseFolder(true);
   }
 
   return (
@@ -194,22 +277,39 @@ export function Rail({
         ) : null}
       </div>
       <div className="border-b border-border">
-        <button
-          type="button"
-          aria-expanded={referenceOpen}
-          onClick={() => setReferenceOpen((value) => !value)}
-          className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-muted hover:text-fg"
-        >
-          <ChevronRight
-            aria-hidden
-            className={cx("size-4 shrink-0 text-subtle transition-transform", referenceOpen && "rotate-90")}
-            strokeWidth={1.75}
-          />
-          <span className="shrink-0 text-sm">Reference a dbt project</span>
-          {referenceOpen || !project.reference ? null : (
-            <span className="truncate font-mono text-sm text-fg">{project.reference.label}</span>
-          )}
-        </button>
+        <div className="flex items-center gap-1 pr-2">
+          <button
+            type="button"
+            aria-expanded={referenceOpen}
+            onClick={() => setReferenceOpen((value) => !value)}
+            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-4 text-left text-muted hover:text-fg"
+          >
+            <ChevronRight
+              aria-hidden
+              className={cx("size-4 shrink-0 text-subtle transition-transform", referenceOpen && "rotate-90")}
+              strokeWidth={1.75}
+            />
+            <span className="shrink-0 text-sm">Reference a dbt project</span>
+            {referenceOpen || !project.reference ? null : (
+              <span className="truncate font-mono text-sm text-fg">{project.reference.label}</span>
+            )}
+          </button>
+          {project.reference && project.reference.kind !== "sample" ? (
+            <Button variant="ghost" disabled={loading} onClick={() => void reloadProject()}>
+              {loading ? "Reloading" : "Reload"}
+            </Button>
+          ) : null}
+        </div>
+        {progress || loadStatus ? (
+          <div className="space-y-2 px-4 pb-3">
+            {progress ? <LoadProgressBar progress={progress} /> : null}
+            {loadStatus ? (
+              <p role="status" className="text-sm text-muted">
+                {loadStatus}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         {referenceOpen ? (
           <form
             className="space-y-2 px-4 pb-3"
@@ -218,12 +318,16 @@ export function Rail({
               setLoading(true);
               setLoadStatus(null);
               setLoadIssues([]);
-              void loadGithubProject(locator, branch)
+              setProgress({ done: 0, total: 0, label: "Looking up the repository…" });
+              void loadGithubProject(locator, branch, report)
                 .then((loaded) => applyLoaded(loaded))
                 .catch((error: unknown) => {
                   setLoadStatus(error instanceof Error ? error.message : "Could not load that repository.");
                 })
-                .finally(() => setLoading(false));
+                .finally(() => {
+                  setLoading(false);
+                  setProgress(null);
+                });
             }}
           >
             <input
@@ -280,11 +384,6 @@ export function Rail({
                 ) : (
                   project.reference.label
                 )}
-              </p>
-            ) : null}
-            {loadStatus ? (
-              <p role="status" className="text-sm text-muted">
-                {loadStatus}
               </p>
             ) : null}
             {loadIssues.length ? (
@@ -596,6 +695,30 @@ export function Rail({
         </Button>
       </div>
     </aside>
+  );
+}
+
+function LoadProgressBar({ progress }: { progress: LoadProgress }) {
+  const known = progress.total > 0;
+  const pct = known ? Math.min(100, Math.max(4, Math.round((progress.done / progress.total) * 100))) : 0;
+  return (
+    <div>
+      <div
+        className="h-1 overflow-hidden rounded-sm bg-surface-2"
+        role="progressbar"
+        aria-label={progress.label}
+        aria-valuemin={0}
+        aria-valuemax={known ? progress.total : undefined}
+        aria-valuenow={known ? progress.done : undefined}
+      >
+        {known ? (
+          <div className="h-full bg-line transition-[width] duration-150" style={{ width: `${pct}%` }} />
+        ) : (
+          <div className="strand-progress h-full bg-line" />
+        )}
+      </div>
+      <p className="mt-1 text-sm text-muted">{progress.label}</p>
+    </div>
   );
 }
 

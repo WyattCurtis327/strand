@@ -55,6 +55,8 @@ export type ProjectReference = {
   kind: "github" | "folder" | "sample";
   label: string;
   href?: string;
+  /** Key for a saved folder handle, so Reload can read the same directory. */
+  handleId?: string;
 };
 
 export type Project = {

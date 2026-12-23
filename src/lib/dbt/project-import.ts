@@ -690,14 +690,22 @@ async function githubJson(url: string): Promise<unknown> {
   return response.json();
 }
 
-export async function loadGithubProject(input: string, branch = ""): Promise<LoadedProject> {
+export type LoadProgress = { done: number; total: number; label: string };
+
+export async function loadGithubProject(
+  input: string,
+  branch = "",
+  onProgress?: (progress: LoadProgress) => void,
+): Promise<LoadedProject> {
   const locator = parseProjectLocator(input, branch);
   if ("error" in locator) throw new Error(locator.error);
+  onProgress?.({ done: 0, total: 0, label: "Looking up the repository…" });
   const resolved: GithubLocator = locator;
   const repoUrl = `https://api.github.com/repos/${resolved.owner}/${resolved.repo}`;
   const meta = asRecord(await githubJson(repoUrl));
   const defaultBranch = meta && typeof meta.default_branch === "string" ? meta.default_branch : "main";
   const ref = resolved.ref || defaultBranch;
+  onProgress?.({ done: 0, total: 0, label: "Listing files…" });
   const commit = asRecord(await githubJson(`${repoUrl}/commits/${encodeURIComponent(ref)}`));
   const sha = commit && typeof commit.sha === "string" ? commit.sha : ref;
   const tree = await listGithubTree(repoUrl, sha);
@@ -734,17 +742,23 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     });
   const files: TextFile[] = [...seed];
   let cursor = 0;
+  let fetched = seed.length;
+  const total = fetchPaths.length + seed.length;
+  onProgress?.({ done: fetched, total, label: total ? `Fetching ${fetched} of ${total}…` : "Reading the project…" });
   async function worker() {
     while (cursor < fetchPaths.length) {
       const index = cursor;
       cursor += 1;
       const path = fetchPaths[index];
       const response = await fetch(rawUrl(resolved, sha, path));
-      if (!response.ok) continue;
-      files.push({ path, text: await response.text() });
+      if (response.ok) files.push({ path, text: await response.text() });
+      fetched += 1;
+      onProgress?.({ done: fetched, total, label: `Fetching ${fetched} of ${total}…` });
     }
   }
   await Promise.all(Array.from({ length: Math.min(6, fetchPaths.length) }, () => worker()));
+  onProgress?.({ done: total, total: Math.max(total, 1), label: "Reading the project…" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
   const sub = resolved.subdir ? `/${resolved.subdir}` : "";
   const loaded = projectFromFiles(files, {
     kind: "github",
@@ -765,7 +779,12 @@ export type DirectoryEntry = {
 };
 
 /** Depth-first scan. Skips build output. Inside installed packages, only macros are read. */
-export async function readDirectory(entry: DirectoryEntry, prefix: string, out: TextFile[] = []): Promise<TextFile[]> {
+export async function readDirectory(
+  entry: DirectoryEntry,
+  prefix: string,
+  out: TextFile[] = [],
+  onProgress?: (progress: LoadProgress) => void,
+): Promise<TextFile[]> {
   const entries = entry.entries?.();
   if (!entries) return out;
   for await (const [name, child] of entries) {
@@ -773,7 +792,7 @@ export async function readDirectory(entry: DirectoryEntry, prefix: string, out: 
       if (SKIP_DIRS.has(name)) continue;
       const next = prefix ? `${prefix}/${name}` : name;
       if (!allowPackageDir(next)) continue;
-      await readDirectory(child, next, out);
+      await readDirectory(child, next, out, onProgress);
       continue;
     }
     const path = prefix ? `${prefix}/${name}` : name;
@@ -782,19 +801,83 @@ export async function readDirectory(entry: DirectoryEntry, prefix: string, out: 
     const file = await child.getFile?.();
     if (!file || file.size > MAX_BYTES) continue;
     out.push({ path, text: await file.text() });
+    onProgress?.({
+      done: out.length,
+      total: 0,
+      label: `Reading ${out.length} file${out.length === 1 ? "" : "s"}…`,
+    });
   }
   return out;
 }
 
-export async function readChosenFiles(list: FileList): Promise<TextFile[]> {
+export async function readChosenFiles(list: FileList, onProgress?: (progress: LoadProgress) => void): Promise<TextFile[]> {
   const files = [...list];
   const out: TextFile[] = [];
-  for (const file of files) {
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
     const named = file as File & { webkitRelativePath?: string };
     const path = named.webkitRelativePath || file.name;
-    if (!/\.(sql|ya?ml|md)$/i.test(path)) continue;
-    if (file.size > MAX_BYTES) continue;
-    out.push({ path, text: await file.text() });
+    if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES) {
+      out.push({ path, text: await file.text() });
+    }
+    onProgress?.({
+      done: index + 1,
+      total: files.length,
+      label: `Reading ${index + 1} of ${files.length}…`,
+    });
   }
   return out;
+}
+
+const FOLDER_HANDLE = "folder";
+
+function openHandleDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("strand-folder", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("handles")) request.result.createObjectStore("handles");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Could not open folder storage."));
+  });
+}
+
+/** Remember a folder so Reload can read it again. Returns the storage key. */
+export async function rememberDirectory(handle: FileSystemDirectoryHandle): Promise<string> {
+  const db = await openHandleDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("handles", "readwrite");
+    tx.objectStore("handles").put(handle, FOLDER_HANDLE);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Could not remember that folder."));
+  });
+  db.close();
+  return FOLDER_HANDLE;
+}
+
+export async function recalledDirectory(): Promise<FileSystemDirectoryHandle | null> {
+  if (typeof indexedDB === "undefined") return null;
+  const db = await openHandleDb();
+  const handle = await new Promise<FileSystemDirectoryHandle | null>((resolve, reject) => {
+    const request = db.transaction("handles", "readonly").objectStore("handles").get(FOLDER_HANDLE);
+    request.onsuccess = () => resolve((request.result as FileSystemDirectoryHandle | undefined) ?? null);
+    request.onerror = () => reject(request.error ?? new Error("Could not read the saved folder."));
+  });
+  db.close();
+  return handle;
+}
+
+export async function directoryPermission(handle: FileSystemDirectoryHandle): Promise<boolean> {
+  const mode = { mode: "read" as const };
+  const permitted = handle as FileSystemDirectoryHandle & {
+    queryPermission?: (descriptor: { mode: "read" }) => Promise<PermissionState>;
+    requestPermission?: (descriptor: { mode: "read" }) => Promise<PermissionState>;
+  };
+  try {
+    if (!permitted.queryPermission || !permitted.requestPermission) return false;
+    if ((await permitted.queryPermission(mode)) === "granted") return true;
+    return (await permitted.requestPermission(mode)) === "granted";
+  } catch {
+    return false;
+  }
 }

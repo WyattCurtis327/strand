@@ -21,7 +21,7 @@ type StrandState = {
   addModel: (name: string) => string | null;
   deleteModel: (name: string) => void;
   importModels: (models: { name: string; sql: string }[]) => void;
-  loadProject: (project: Project, patch?: Partial<CompileSettings>) => void;
+  loadProject: (project: Project, patch?: Partial<CompileSettings>, keepPlace?: boolean) => void;
   setEnv: (key: string, value: string) => void;
   updateVar: (index: number, patch: { key?: string; value?: string }) => void;
   addVar: () => void;
@@ -183,12 +183,15 @@ export const useStrand = create<StrandState>()(
           tab: "compile",
         });
       },
-      loadProject: (project, patch) => {
+      loadProject: (project, patch, keepPlace) => {
+        const previous = get().selected;
         const selected =
-          project.models.find((model) => !model.unloaded && /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
-          project.models.find((model) => !model.unloaded)?.name ??
-          project.models[0]?.name ??
-          "";
+          keepPlace && project.models.some((model) => model.name === previous)
+            ? previous
+            : (project.models.find((model) => !model.unloaded && /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
+              project.models.find((model) => !model.unloaded)?.name ??
+              project.models[0]?.name ??
+              "");
         const model = project.models.find((item) => item.name === selected);
         const base = patch ? { ...get().settings, ...patch, env: patch.env ?? get().settings.env ?? [] } : get().settings;
         const applied = applyTemplates(project, { ...base, env: base.env ?? [] });
@@ -196,7 +199,7 @@ export const useStrand = create<StrandState>()(
         set({
           project: applied.project,
           selected,
-          tab: "compile",
+          tab: keepPlace ? get().tab : "compile",
           settings,
         });
       },

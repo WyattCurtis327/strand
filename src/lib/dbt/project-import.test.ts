@@ -288,4 +288,7 @@ test("readDirectory walks nested folders and skips package builds", async () => 
     files.map((item) => item.path).sort(),
     ["pilot/dbt_packages/dbt_utils/macros/star.sql", "pilot/dbt_project.yml", "pilot/models/bronze/a.sql", "pilot/models/silver/nested/b.sql"],
   );
+  const seen: string[] = [];
+  await readDirectory(tree, "pilot", [], (progress) => seen.push(progress.label));
+  assert.deepEqual(seen, ["Reading 1 file…", "Reading 2 files…", "Reading 3 files…", "Reading 4 files…"]);
 });
