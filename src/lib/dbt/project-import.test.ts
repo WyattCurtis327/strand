@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { compileModel } from "./compile.ts";
 import { parseProjectLocator, pickSqlFiles, projectFromFiles, readDirectory, type DirectoryEntry } from "./project-import.ts";
+import { describeTest } from "./test-doc.ts";
 import { DEFAULT_SETTINGS } from "./sample.ts";
 
 test("parseProjectLocator accepts owner/repo and github tree urls", () => {
@@ -323,11 +324,18 @@ analysis-paths: [analyses]
   assert.equal(loaded.project.macros?.some((macro) => macro.name === "order_key"), true);
   assert.deepEqual(loaded.project.layout?.seeds, ["seeds"]);
   assert.match(loaded.project.nodes?.find((node) => node.kind === "analysis")?.text ?? "", /count\(\*\)/);
+  assert.match(loaded.project.nodes?.find((node) => node.kind === "test")?.text ?? "", /order_id < 0/);
   const seed = loaded.project.nodes?.find((node) => node.kind === "seed");
   assert.equal(seed?.description, "Status lookup.");
   assert.equal(seed?.rows, 1);
   assert.match(seed?.text ?? "", /ok,ready/);
   assert.equal(seed?.columns?.[0]?.description, "Short code.");
+});
+
+test("a singular test says which model it checks", () => {
+  const lines = describeTest("select * from {{ ref('orders') }} where order_id < 0\n");
+  assert.match(lines.join(" "), /failures/);
+  assert.match(lines.join(" "), /Checks orders/);
 });
 
 test("readDirectory walks nested folders and skips package builds", async () => {

@@ -758,12 +758,17 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
   }
   const listed = (kind: string): StructureRow[] =>
     (nodes.get(kind) ?? []).map((node) =>
-      kind === "analysis" || kind === "seed"
+      kind === "analysis" || kind === "seed" || kind === "test"
         ? {
             key: node.path,
             label: node.name,
             detail: "",
-            inspect: kind === "seed" ? { kind: "seed", path: node.path } : { kind: "analysis", path: node.path },
+            inspect:
+              kind === "seed"
+                ? { kind: "seed", path: node.path }
+                : kind === "test"
+                  ? { kind: "test", path: node.path }
+                  : { kind: "analysis", path: node.path },
           }
         : { key: node.path, label: node.path, detail: "" },
     );

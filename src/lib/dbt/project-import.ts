@@ -545,7 +545,7 @@ export function projectFromFiles(
     if (kind !== "snapshot" && kind !== "seed" && kind !== "test" && kind !== "analysis") continue;
     const stem = rel.split("/").pop()?.replace(/\.(sql|csv)$/i, "") || rel;
     const seedDoc = kind === "seed" ? described.get(`seed:${stem}`) : undefined;
-    const preview = kind === "seed" || kind === "analysis" ? previewText(file.text) : null;
+    const preview = kind === "seed" || kind === "analysis" || kind === "test" ? previewText(file.text) : null;
     nodes.push({
       kind,
       name: stem,
@@ -834,8 +834,8 @@ export async function loadGithubProject(
   }
   const spec = seed[0] ? parseDbtProject(seed[0].text) : null;
   const keep = spec
-    ? [...spec.modelPaths, ...spec.snapshotPaths, ...spec.macroPaths, ...spec.analysisPaths]
-    : ["models", "snapshots", "macros", "analyses"];
+    ? [...spec.modelPaths, ...spec.snapshotPaths, ...spec.macroPaths, ...spec.analysisPaths, ...spec.testPaths]
+    : ["models", "snapshots", "macros", "analyses", "tests"];
   const fetchPaths = wanted
     .map((item) => item.path ?? "")
     .filter((path) => path && underRoot(path, root) && path !== projectPath)

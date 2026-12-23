@@ -1,4 +1,5 @@
 import type { Project } from "@/lib/dbt/compile";
+import { describeTest } from "@/lib/dbt/test-doc";
 import { useStrand } from "@/lib/dbt/store";
 import { cx } from "./ui";
 
@@ -7,7 +8,8 @@ export type Inspect =
   | { kind: "macro"; name: string; package?: string }
   | { kind: "source"; source: string; table: string }
   | { kind: "analysis"; path: string }
-  | { kind: "seed"; path: string };
+  | { kind: "seed"; path: string }
+  | { kind: "test"; path: string };
 
 export function sameInspect(a: Inspect | null, b: Inspect | null): boolean {
   if (!a || !b || a.kind !== b.kind) return false;
@@ -16,6 +18,7 @@ export function sameInspect(a: Inspect | null, b: Inspect | null): boolean {
   if (a.kind === "source" && b.kind === "source") return a.source === b.source && a.table === b.table;
   if (a.kind === "analysis" && b.kind === "analysis") return a.path === b.path;
   if (a.kind === "seed" && b.kind === "seed") return a.path === b.path;
+  if (a.kind === "test" && b.kind === "test") return a.path === b.path;
   return false;
 }
 
@@ -103,6 +106,17 @@ function renderInspect(project: Project, item: Inspect): { kicker: string; title
       meta: item.path,
       prose,
       code: node?.text?.trim() || "CSV was not loaded. Reload the project to read seeds.",
+    };
+  }
+  if (item.kind === "test") {
+    const node = project.nodes?.find((entry) => entry.kind === "test" && entry.path === item.path);
+    const sql = node?.text?.trim() ?? "";
+    return {
+      kicker: "Test",
+      title: node?.name || item.path.split("/").pop()?.replace(/\.sql$/i, "") || item.path,
+      meta: item.path,
+      prose: describeTest(sql),
+      code: sql || "SQL was not loaded. Reload the project to read tests.",
     };
   }
   const node = project.nodes?.find((entry) => entry.kind === "analysis" && entry.path === item.path);
