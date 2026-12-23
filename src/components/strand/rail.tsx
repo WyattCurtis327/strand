@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
-import { Button, controlClass, cx, FieldLabel } from "./ui";
+import { Button, controlClass, cx } from "./ui";
 
 export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) {
   const project = useStrand((s) => s.project);
@@ -37,6 +37,8 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
   const needle = query.trim().toLowerCase();
   const models = project.models.filter((model) => !needle || model.name.toLowerCase().includes(needle));
   const readOnly = isReadOnlyProject(project);
+  const [projectOpen, setProjectOpen] = useState(() => !readOnly);
+  const [referenceOpen, setReferenceOpen] = useState(() => !readOnly);
 
   function choose(name: string) {
     setSelected(name);
@@ -116,106 +118,138 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
         "md:static md:flex md:w-96 md:shrink-0 md:border-r",
       )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 md:py-4">
-        <label className="min-w-0 flex-1">
-          <FieldLabel>Project</FieldLabel>
-          <input
-            value={project.name}
-            onChange={(event) => renameProject(event.target.value)}
-            readOnly={readOnly}
-            className={cx(controlClass, "mt-1")}
-            aria-label="Project name"
-          />
-        </label>
-        <Button className="mt-5 md:hidden" variant="ghost" onClick={onClose}>
-          Close
-        </Button>
-      </div>
-      <form
-        className="space-y-2 border-b border-border px-4 py-3"
-        onSubmit={(event) => {
-          event.preventDefault();
-          setLoading(true);
-          setLoadStatus(null);
-          setLoadIssues([]);
-          void loadGithubProject(locator, branch)
-            .then((loaded) => applyLoaded(loaded))
-            .catch((error: unknown) => {
-              setLoadStatus(error instanceof Error ? error.message : "Could not load that repository.");
-            })
-            .finally(() => setLoading(false));
-        }}
-      >
-        <FieldLabel>Reference a dbt project</FieldLabel>
-        <input
-          value={locator}
-          onChange={(event) => setLocator(event.target.value)}
-          placeholder="owner/repo or github.com URL"
-          aria-label="GitHub repository"
-          className={cx(controlClass, "mt-1 font-mono")}
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-        />
-        <div className="flex gap-2">
-          <input
-            value={branch}
-            onChange={(event) => setBranch(event.target.value)}
-            placeholder="branch"
-            aria-label="Branch"
-            className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-          />
-          <Button type="submit" variant="primary" disabled={loading}>
-            {loading ? "Loading" : "Load"}
+      <div className="border-b border-border">
+        <div className="flex items-center gap-2 px-3 py-2">
+          <button
+            type="button"
+            aria-expanded={projectOpen}
+            onClick={() => setProjectOpen((value) => !value)}
+            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-sm px-1 text-left text-muted hover:text-fg"
+          >
+            <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", projectOpen && "rotate-90")}>
+              ›
+            </span>
+            <span className="shrink-0 text-sm">Project</span>
+            {projectOpen ? null : <span className="truncate font-mono text-sm text-fg">{project.name}</span>}
+          </button>
+          <Button className="md:hidden" variant="ghost" onClick={onClose}>
+            Close
           </Button>
         </div>
-        <input
-          ref={(node) => {
-            folderRef.current = node;
-            node?.setAttribute("webkitdirectory", "");
-          }}
-          type="file"
-          multiple
-          className="sr-only"
-          aria-label="dbt project folder"
-          onChange={(event) => {
-            void onFolder(event.target.files);
-            event.target.value = "";
-          }}
-        />
-        <Button className="w-full" disabled={loading} onClick={() => void chooseFolder()}>
-          Choose folder
-        </Button>
-        <p className="text-sm text-subtle">
-          Public repos load in the browser. A local folder is opened read only. Nothing is written back.
-        </p>
-        {project.reference ? (
-          <p className="truncate font-mono text-sm text-muted">
-            {project.reference.href ? (
-              <a href={project.reference.href} target="_blank" rel="noreferrer" className="underline-offset-4 hover:underline">
-                {project.reference.label}
-              </a>
-            ) : (
-              project.reference.label
-            )}
-          </p>
+        {projectOpen ? (
+          <div className="px-4 pb-3">
+            <input
+              value={project.name}
+              onChange={(event) => renameProject(event.target.value)}
+              readOnly={readOnly}
+              className={controlClass}
+              aria-label="Project name"
+            />
+          </div>
         ) : null}
-        {loadStatus ? (
-          <p role="status" className="text-sm text-muted">
-            {loadStatus}
-          </p>
+      </div>
+      <div className="border-b border-border">
+        <button
+          type="button"
+          aria-expanded={referenceOpen}
+          onClick={() => setReferenceOpen((value) => !value)}
+          className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-muted hover:text-fg"
+        >
+          <span aria-hidden className={cx("w-3 shrink-0 text-center text-subtle", referenceOpen && "rotate-90")}>
+            ›
+          </span>
+          <span className="shrink-0 text-sm">Reference a dbt project</span>
+          {referenceOpen || !project.reference ? null : (
+            <span className="truncate font-mono text-sm text-fg">{project.reference.label}</span>
+          )}
+        </button>
+        {referenceOpen ? (
+          <form
+            className="space-y-2 px-4 pb-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setLoading(true);
+              setLoadStatus(null);
+              setLoadIssues([]);
+              void loadGithubProject(locator, branch)
+                .then((loaded) => applyLoaded(loaded))
+                .catch((error: unknown) => {
+                  setLoadStatus(error instanceof Error ? error.message : "Could not load that repository.");
+                })
+                .finally(() => setLoading(false));
+            }}
+          >
+            <input
+              value={locator}
+              onChange={(event) => setLocator(event.target.value)}
+              placeholder="owner/repo or github.com URL"
+              aria-label="GitHub repository"
+              className={cx(controlClass, "font-mono")}
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <div className="flex gap-2">
+              <input
+                value={branch}
+                onChange={(event) => setBranch(event.target.value)}
+                placeholder="branch"
+                aria-label="Branch"
+                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+              <Button type="submit" variant="primary" disabled={loading}>
+                {loading ? "Loading" : "Load"}
+              </Button>
+            </div>
+            <input
+              ref={(node) => {
+                folderRef.current = node;
+                node?.setAttribute("webkitdirectory", "");
+              }}
+              type="file"
+              multiple
+              className="sr-only"
+              aria-label="dbt project folder"
+              onChange={(event) => {
+                void onFolder(event.target.files);
+                event.target.value = "";
+              }}
+            />
+            <Button className="w-full" disabled={loading} onClick={() => void chooseFolder()}>
+              Choose folder
+            </Button>
+            <p className="text-sm text-subtle">
+              Public repos load in the browser. A local folder is opened read only. Nothing is written back.
+            </p>
+            {project.reference ? (
+              <p className="truncate font-mono text-sm text-muted">
+                {project.reference.href ? (
+                  <a href={project.reference.href} target="_blank" rel="noreferrer" className="underline-offset-4 hover:underline">
+                    {project.reference.label}
+                  </a>
+                ) : (
+                  project.reference.label
+                )}
+              </p>
+            ) : null}
+            {loadStatus ? (
+              <p role="status" className="text-sm text-muted">
+                {loadStatus}
+              </p>
+            ) : null}
+            {loadIssues.length ? (
+              <ul className="space-y-1 text-sm text-subtle">
+                {loadIssues.slice(0, 4).map((issue) => (
+                  <li key={issue}>{issue}</li>
+                ))}
+              </ul>
+            ) : null}
+          </form>
         ) : null}
-        {loadIssues.length ? (
-          <ul className="space-y-1 text-sm text-subtle">
-            {loadIssues.slice(0, 4).map((issue) => (
-              <li key={issue}>{issue}</li>
-            ))}
-          </ul>
-        ) : null}
-      </form>
+      </div>
       <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
         <label className="block px-1">
           <span className="sr-only">Search models</span>
