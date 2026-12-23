@@ -1,5 +1,5 @@
 import { parse, parseAllDocuments } from "yaml";
-import { extractConfig, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
+import { extractConfig, renderSnippet, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
 
 export type TextFile = { path: string; text: string };
 
@@ -330,8 +330,8 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       schema: spec.schema || "",
       incremental: false,
     });
-    const schema = fromSql.schema || doc?.schema || fromPath.schema || spec.schema || undefined;
-    const catalog = fromSql.database || doc?.database || fromPath.database || spec.database || undefined;
+    const schema = settleLocation(fromSql.schema || doc?.schema || fromPath.schema || spec.schema, issues);
+    const catalog = settleLocation(fromSql.database || doc?.database || fromPath.database || spec.database, issues);
     models.push({
       name,
       sql: file.text,
@@ -347,7 +347,7 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
     issues.unshift("No models or sources were found. Point at the folder that contains dbt_project.yml.");
   }
 
-  const database = spec.database || sources.find((source) => source.database)?.database || spec.name;
+  const database = settleLocation(spec.database || sources.find((source) => source.database)?.database || spec.name, issues) || spec.name;
   for (const source of sources) {
     if (!source.database) source.database = database;
   }
@@ -361,7 +361,7 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       reference,
     },
     database,
-    schema: spec.schema || "analytics",
+    schema: settleLocation(spec.schema, issues) || "analytics",
     issues,
   };
 }
@@ -401,6 +401,22 @@ export function pickSqlFiles(files: TextFile[], limit = MAX_SQL, byteBudget = MA
   }
   picked.sort((a, b) => a.path.localeCompare(b.path));
   return { files: picked, omitted: files.length - picked.length };
+}
+
+function settleLocation(value: string | null | undefined, issues: string[]): string | null {
+  if (!value) return null;
+  if (!value.includes("{{") && !value.includes("{%")) return value;
+  const rendered = renderSnippet(value, {
+    dialect: "databricks",
+    targetName: "dev",
+    database: "",
+    schema: "",
+    incremental: false,
+  });
+  for (const warning of rendered.warnings) {
+    if (!issues.includes(warning)) issues.push(warning);
+  }
+  return rendered.text || null;
 }
 
 function locationAlong(

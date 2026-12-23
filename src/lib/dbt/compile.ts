@@ -77,6 +77,7 @@ type Val =
   | { t: "bool"; v: boolean }
   | { t: "null" }
   | { t: "list"; v: Val[] }
+  | { t: "map"; v: { key: string; value: Val }[] }
   | { t: "sql"; v: string };
 
 type Tok = {
@@ -276,6 +277,8 @@ function stringify(v: Val): string {
       return v.v;
     case "list":
       return v.v.map(stringify).join(", ");
+    case "map":
+      return v.v.map((entry) => `${entry.key}: ${stringify(entry.value)}`).join(", ");
   }
 }
 
@@ -292,6 +295,8 @@ function truthy(v: Val): boolean {
       return v.v.length > 0;
     case "list":
       return v.v.length > 0;
+    case "map":
+      return v.v.length > 0;
   }
 }
 
@@ -300,6 +305,7 @@ function valText(v: Val): string {
   if (v.t === "num") return String(v.v);
   if (v.t === "bool") return v.v ? "true" : "false";
   if (v.t === "null") return "";
+  if (v.t === "map") return v.v.map((entry) => `${entry.key}: ${valText(entry.value)}`).join(", ");
   return v.v.map(valText).join(", ");
 }
 
@@ -381,7 +387,7 @@ class Parser {
       return { t: "list", v: items };
     }
     while (true) {
-      items.push(this.parseOr());
+      items.push(this.parseCond());
       this.skip();
       if (this.peek() === ",") {
         this.i++;
@@ -430,7 +436,7 @@ class Parser {
           this.i = save;
         }
       }
-      const val = this.parseOr();
+      const val = this.parseCond();
       if (namedKey) named[namedKey] = val;
       else pos.push(val);
       this.skip();
@@ -452,13 +458,14 @@ class Parser {
     const c = this.peek();
     if (c === "(") {
       this.i++;
-      const v = this.parseOr();
+      const v = this.parseCond();
       this.skip();
       if (this.peek() !== ")") throw new ParseError("expected )");
       this.i++;
       return this.parseFilters(v);
     }
     if (c === "[") return this.parseFilters(this.parseList());
+    if (c === "{") return this.parseFilters(this.parseDict());
     if (c === "'" || c === '"') return this.parseFilters({ t: "str", v: this.parseString() });
     if (/[0-9]/.test(c)) return this.parseFilters({ t: "num", v: this.parseNumber() });
     if (/[A-Za-z_]/.test(c)) {
@@ -489,10 +496,8 @@ class Parser {
       this.skip();
       const name = this.parseIdent().toLowerCase();
       this.skip();
-      let args: Val[] = [];
-      if (this.peek() === "(") {
-        args = this.parseArgs().pos;
-      }
+      let args: { pos: Val[]; named: Record<string, Val> } = { pos: [], named: {} };
+      if (this.peek() === "(") args = this.parseArgs();
       v = applyFilter(name, v, args);
     }
     return v;
@@ -574,6 +579,20 @@ class Parser {
       const right = this.parseConcat();
       return { t: "bool", v: includes(left, right) };
     }
+    if (this.eatWord("is")) {
+      const neg = this.eatWord("not");
+      const test = this.parseIdent().toLowerCase();
+      let ok = false;
+      if (test === "string") ok = left.t === "str";
+      else if (test === "number") ok = left.t === "num";
+      else if (test === "none" || test === "undefined") ok = left.t === "null";
+      else if (test === "defined") ok = left.t !== "null";
+      else if (test === "boolean") ok = left.t === "bool";
+      else if (test === "mapping") ok = left.t === "map";
+      else if (test === "sequence" || test === "iterable") ok = left.t === "list" || left.t === "str";
+      if (neg) ok = !ok;
+      return { t: "bool", v: ok };
+    }
     const ops = ["==", "!=", ">=", "<=", ">", "<"] as const;
     this.skip();
     const op = ops.find((o) => this.s.startsWith(o, this.i));
@@ -600,6 +619,49 @@ class Parser {
     }
     return left;
   }
+
+  parseCond(): Val {
+    const body = this.parseOr();
+    if (!this.eatWord("if")) return body;
+    const test = this.parseOr();
+    if (!this.eatWord("else")) throw new ParseError("expected else");
+    const other = this.parseCond();
+    return truthy(test) ? body : other;
+  }
+
+  parseDict(): Val {
+    this.i++;
+    const entries: { key: string; value: Val }[] = [];
+    this.skip();
+    if (this.peek() === "}") {
+      this.i++;
+      return { t: "map", v: entries };
+    }
+    while (true) {
+      this.skip();
+      const key = this.peek() === "'" || this.peek() === '"' ? this.parseString() : this.parseIdent();
+      this.skip();
+      if (this.peek() !== ":") throw new ParseError("expected :");
+      this.i++;
+      entries.push({ key, value: this.parseCond() });
+      this.skip();
+      if (this.peek() === ",") {
+        this.i++;
+        this.skip();
+        if (this.peek() === "}") {
+          this.i++;
+          break;
+        }
+        continue;
+      }
+      if (this.peek() === "}") {
+        this.i++;
+        break;
+      }
+      throw new ParseError("expected }");
+    }
+    return { t: "map", v: entries };
+  }
 }
 
 function includes(left: Val, right: Val): boolean {
@@ -613,6 +675,7 @@ function canonical(v: Val): string {
   if (v.t === "null") return "null";
   if (v.t === "num") return `n:${v.v}`;
   if (v.t === "list") return `l:${v.v.map(canonical).join("|")}`;
+  if (v.t === "map") return `m:${v.v.map((entry) => `${entry.key}=${canonical(entry.value)}`).join("|")}`;
   return `s:${v.t === "str" ? v.v : v.v}`;
 }
 
@@ -636,17 +699,46 @@ function compare(left: Val, right: Val, op: "==" | "!=" | ">" | "<" | ">=" | "<=
   return ls <= rs;
 }
 
-function applyFilter(name: string, v: Val, args: Val[]): Val {
+function applyFilter(
+  name: string,
+  v: Val,
+  args: { pos: Val[]; named: Record<string, Val> },
+): Val {
   if (name === "upper") return { t: "str", v: stringify(v).toUpperCase() };
   if (name === "lower") return { t: "str", v: stringify(v).toLowerCase() };
   if (name === "trim") return { t: "str", v: stringify(v).trim() };
   if (name === "default") {
     const empty = v.t === "null" || (v.t === "str" && v.v === "") || (v.t === "sql" && v.v === "");
-    return empty ? (args[0] ?? v) : v;
+    return empty ? (args.pos[0] ?? v) : v;
   }
   if (name === "length") {
     if (v.t === "list") return { t: "num", v: v.v.length };
+    if (v.t === "map") return { t: "num", v: v.v.length };
     return { t: "num", v: stringify(v).length };
+  }
+  if (name === "list") {
+    if (v.t === "list") return v;
+    if (v.t === "map") return { t: "list", v: v.v.map((entry) => entry.value) };
+    return { t: "list", v: [v] };
+  }
+  if (name === "map") {
+    const items = v.t === "list" ? v.v : [];
+    const attr = args.named.attribute ? valText(args.named.attribute) : "";
+    const fn = (args.pos[0] ? valText(args.pos[0]) : "").toLowerCase();
+    return {
+      t: "list",
+      v: items.map((item) => {
+        if (attr) {
+          if (item.t === "map") {
+            const found = item.v.find((entry) => entry.key === attr);
+            return found ? found.value : { t: "str", v: "" };
+          }
+          return { t: "str", v: "" };
+        }
+        if (fn === "lower" || fn === "upper" || fn === "trim") return applyFilter(fn, item, { pos: [], named: {} });
+        return item;
+      }),
+    };
   }
   return v;
 }
@@ -663,6 +755,38 @@ function applyConfig(ctx: Ctx, named: Record<string, Val>) {
     else if (key === "incremental_strategy") ctx.config.incrementalStrategy = valText(val) || null;
     else ctx.config.extras.push({ key, value: valText(val) });
   }
+}
+
+function warnOnce(ctx: Ctx, message: string) {
+  if (!ctx.warnings.includes(message)) ctx.warnings.push(message);
+}
+
+function sqlArg(v: Val): string {
+  if (v.t === "str") return `'${v.v.replace(/'/g, "''")}'`;
+  if (v.t === "null") return "null";
+  if (v.t === "bool") return v.v ? "true" : "false";
+  if (v.t === "list") return `[${v.v.map(sqlArg).join(", ")}]`;
+  return stringify(v);
+}
+
+function renderCall(name: string, args: { pos: Val[]; named: Record<string, Val> }): string {
+  const pos = args.pos.map(sqlArg);
+  const named = Object.entries(args.named).map(([key, value]) => `${key}=${sqlArg(value)}`);
+  return `${name}(${[...pos, ...named].join(", ")})`;
+}
+
+function strftime(format: string): string {
+  const tokens: Record<string, string> = {
+    "%Y": "2026",
+    "%m": "01",
+    "%d": "01",
+    "%H": "00",
+    "%M": "00",
+    "%S": "00",
+    "%f": "000000",
+    "%%": "%",
+  };
+  return format.replace(/%[YmdHMS%f%]/g, (token) => tokens[token] ?? token);
 }
 
 function surrogate(cols: string[], dialect: Dialect): string {
@@ -721,6 +845,22 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     return { t: "str", v: "" };
   }
   if (fn === "is_incremental") return { t: "bool", v: ctx.settings.incremental };
+  if (fn === "env_var") {
+    const key = valText(args.pos[0] ?? { t: "str", v: "" });
+    if (!key) throw new ParseError("env_var() needs a name");
+    if (args.pos[1]) return args.pos[1];
+    warnOnce(ctx, `env_var('${key}') is not set in Strand. Using ${key}.`);
+    return { t: "str", v: key };
+  }
+  if (fn === "adapter.get_columns_in_relation") {
+    warnOnce(ctx, "adapter.get_columns_in_relation() needs the warehouse, so no columns are listed.");
+    return { t: "list", v: [] };
+  }
+  if (fn === "run_started_at.strftime" || fn.endsWith(".strftime")) {
+    const format = valText(args.pos[0] ?? { t: "str", v: "%Y-%m-%d %H:%M:%S" });
+    warnOnce(ctx, "run_started_at is dbt's run clock. Strand uses 2026-01-01 00:00:00.");
+    return { t: "str", v: strftime(format) };
+  }
   if (fn === "dbt_utils.generate_surrogate_key" || fn === "dbt_utils.surrogate_key") {
     const list = args.pos[0];
     if (!list || list.t !== "list") throw new ParseError("surrogate_key expects a list");
@@ -729,7 +869,8 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
   }
   if (fn === "this") return { t: "sql", v: currentRelation(ctx) };
-  throw new ParseError(`unsupported ${name}()`);
+  warnOnce(ctx, `${name}() is a project macro, so Strand leaves the call in place.`);
+  return { t: "sql", v: renderCall(name, args) };
 }
 
 function resolvePath(parts: string[], ctx: Ctx): Val {
@@ -739,6 +880,15 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (n === "false" || n === "False") return { t: "bool", v: false };
     if (n === "none" || n === "None" || n === "null" || n === "Null") return { t: "null" };
     if (n === "this") return { t: "sql", v: currentRelation(ctx) };
+    if (n === "execute") return { t: "bool", v: true };
+    if (n === "invocation_id") {
+      warnOnce(ctx, "invocation_id is assigned when dbt runs. Strand uses strand.");
+      return { t: "str", v: "strand" };
+    }
+    if (n === "run_started_at") {
+      warnOnce(ctx, "run_started_at is dbt's run clock. Strand uses 2026-01-01 00:00:00.");
+      return { t: "str", v: "2026-01-01 00:00:00.000000" };
+    }
     if (n in ctx.scope) return ctx.scope[n];
     if (n === "target") return { t: "str", v: ctx.settings.targetName };
     throw new ParseError(`unknown name '${n}'`);
@@ -765,7 +915,7 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
 
 function evalExpr(expr: string, ctx: Ctx): Val {
   const p = new Parser(expr, ctx);
-  const v = p.parseOr();
+  const v = p.parseCond();
   p.skip();
   if (p.remaining().trim()) throw new ParseError(`leftover '${p.remaining().trim().slice(0, 24)}'`);
   return v;
@@ -896,7 +1046,7 @@ function splitForIf(expr: string): { list: string; filter: string | null } {
     else if (c === ")" || c === "]") depth = Math.max(0, depth - 1);
     else if (depth === 0) {
       const m = /^\s+if\s+/i.exec(expr.slice(i));
-      if (m) {
+      if (m && !/\belse\b/i.test(expr.slice(i + m[0].length))) {
         return { list: expr.slice(0, i).trim(), filter: expr.slice(i + m[0].length).trim() };
       }
     }
@@ -1099,6 +1249,17 @@ export function compileModel(modelName: string, project: Project, settings: Comp
     relation: currentRelation(ctx),
     sawIncremental: sawIncremental(sql),
   };
+}
+
+export function renderSnippet(
+  text: string,
+  settings: CompileSettings,
+  vars: { key: string; value: string }[] = [],
+): { text: string; warnings: string[] } {
+  const ctx = makeCtx("", { name: "", models: [], sources: [], vars }, settings, new Map());
+  const buf = { out: "" };
+  renderUntil({ buf, i: 0 }, lex(text), ctx, new Set());
+  return { text: buf.out.trim(), warnings: [...new Set(ctx.warnings)] };
 }
 
 export function inferLayer(name: string): "staging" | "intermediate" | "mart" | "other" {

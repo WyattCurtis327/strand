@@ -201,3 +201,36 @@ test("write-up explains jinja and transformation steps", () => {
   assert.ok(payments.jinja.some((note) => note.title === "this"));
   assert.ok(payments.steps.some((step) => step.title === "CTE charges" && /Groups by order_id/.test(step.detail)));
 });
+
+test("real project jinja compiles instead of failing the block", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "lta_lead",
+    description: "",
+    sql: `{{ config(
+      materialized='incremental',
+      unique_key=['lead_transaction_xref_hkey', 'valid_from'],
+      full_refresh=(none if (var('allow_lta_full_refresh', false) and env_var('DBT_ENVIRONMENT', '') | lower == 'feature') else false),
+      contract={'enforced': True}
+    ) }}
+select
+    {{ lead_nk('a.lead_guid', 'a.lead_source_system_code') }} as lead_nk,
+    cast('{{ run_started_at.strftime('%Y-%m-%d %H:%M:%S.%f') }}' as timestamp) as run_at,
+    '{{ invocation_id }}' as invocation_id,
+    '{{ 'new_versions' if is_incremental() else 'incoming' }}' as batch
+{% set columns = adapter.get_columns_in_relation(this) | map(attribute='name') | map('lower') | list if execute and this is not string else [] %}
+{% for col in columns %}
+, {{ col }}
+{% endfor %}
+`,
+  });
+  const compiled = compileModel("lta_lead", project, { ...DEFAULT_SETTINGS, incremental: true });
+  assert.equal(compiled.config.materialized, "incremental");
+  assert.equal(compiled.config.uniqueKey, "lead_transaction_xref_hkey, valid_from");
+  assert.match(compiled.sql, /lead_nk\('a\.lead_guid', 'a\.lead_source_system_code'\)/);
+  assert.match(compiled.sql, /cast\('2026-01-01 00:00:00\.000000' as timestamp\)/);
+  assert.match(compiled.sql, /'strand'/);
+  assert.match(compiled.sql, /'new_versions'/);
+  assert.ok(compiled.warnings.some((warning) => warning.includes("get_columns_in_relation")));
+  assert.ok(!compiled.warnings.some((warning) => warning.includes("expected )") || warning.includes("expected a list") || warning.includes("Could not compile")));
+});
