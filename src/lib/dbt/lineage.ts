@@ -9,6 +9,7 @@ export type GNode = {
   sub: string;
   x: number;
   y: number;
+  w: number;
 };
 
 export type Graph = {
@@ -32,6 +33,10 @@ const NODE_H = 56;
 const GAP_X = 64;
 const GAP_Y = 14;
 const HEADER = 28;
+
+function nodeWidth(label: string): number {
+  return Math.max(NODE_W, Math.ceil(label.length * 8.6) + 36);
+}
 
 type NodeInfo = { id: string; label: string; kind: NodeKind; sub: string };
 
@@ -155,18 +160,21 @@ function layout(info: Map<string, NodeInfo>, parents: Map<string, string[]>, edg
   const nodes: GNode[] = [];
   const headers: { x: number; label: string }[] = [];
   let height = HEADER + NODE_H;
-  keys.forEach((key, column) => {
+  let x = 0;
+  let width = NODE_W;
+  keys.forEach((key) => {
     const ids = layers.get(key) ?? [];
-    const x = column * (NODE_W + GAP_X);
+    const colW = Math.max(NODE_W, ...ids.map((id) => nodeWidth(info.get(id)?.label ?? id)));
     const colNodes: GNode[] = ids.map((id, row) => {
       const node = info.get(id)!;
-      return { id, kind: node.kind, title: node.label, sub: node.sub, x, y: HEADER + row * (NODE_H + GAP_Y) };
+      return { id, kind: node.kind, title: node.label, sub: node.sub, x, y: HEADER + row * (NODE_H + GAP_Y), w: colW };
     });
     headers.push({ x, label: columnLabel(colNodes) });
     nodes.push(...colNodes);
     height = Math.max(height, HEADER + ids.length * (NODE_H + GAP_Y) - GAP_Y);
+    x += colW + GAP_X;
+    width = x - GAP_X;
   });
-  const width = Math.max(NODE_W, keys.length * (NODE_W + GAP_X) - GAP_X);
   return { nodes, edges, headers, width: width + 8, height: height + 8 };
 }
 

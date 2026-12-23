@@ -290,7 +290,7 @@ export function LineageView() {
                 const active = keep.has(edge.from) && keep.has(edge.to);
                 const onColumn = Boolean(column && columnNodes.has(edge.from) && columnNodes.has(edge.to));
                 const via = column ? edgeVia(edge.from, edge.to) : null;
-                const x1 = from.x + 188;
+                const x1 = from.x + from.w;
                 const y1 = from.y + 28;
                 const x2 = to.x;
                 const y2 = to.y + 28;
@@ -325,6 +325,7 @@ export function LineageView() {
                   onClick={() => {
                     if (node.kind === "model") setSelected(node.id);
                   }}
+                  title={node.title}
                   className={cx(
                     "absolute flex flex-col justify-center rounded-md border px-3 text-left",
                     active ? "border-accent bg-surface-2" : "border-border bg-surface",
@@ -333,12 +334,12 @@ export function LineageView() {
                   style={{
                     left: node.x,
                     top: node.y,
-                    width: 188,
+                    width: node.w,
                     height: 56,
                     boxShadow: hop ? `inset 3px 0 0 ${VIA_STROKE[hop.via]}` : undefined,
                   }}
                 >
-                  <span className="truncate font-mono text-sm text-fg">{node.title}</span>
+                  <span className="whitespace-nowrap font-mono text-sm text-fg">{node.title}</span>
                   <span className="truncate text-sm text-subtle">
                     {names.length
                       ? `${names.join(", ")}${hop ? ` · ${viaLabel(hop)}` : ""}`
@@ -401,7 +402,7 @@ export function LineageView() {
                 type="button"
                 onClick={() => setSelected(step.id)}
                 className={cx(
-                  "h-11 max-w-64 shrink-0 truncate rounded-sm border px-3 font-mono text-sm",
+                  "h-11 shrink-0 whitespace-nowrap rounded-sm border px-3 font-mono text-sm",
                   step.place === "focus" ? "border-accent bg-surface-2 text-fg" : "border-border text-muted hover:text-fg",
                 )}
               >
