@@ -118,6 +118,37 @@ test("macro bodies and adapter.dispatch compile into the sql", () => {
   assert.match(result.sql, /`silver`\.`spoke`\.`conversation`/);
 });
 
+test("star, filtered columns, builtins, and full refresh compile to sql", () => {
+  const project = sampleProject();
+  const orders = project.sources.find((source) => source.table === "orders");
+  assert.ok(orders);
+  orders.columns = [
+    { name: "order_id", description: "" },
+    { name: "status", description: "" },
+    { name: "ignored", description: "" },
+  ];
+  project.models.push({
+    name: "starred",
+    description: "",
+    sql: `select {{ dbt_utils.star(from=source('erp', 'orders'), except=['ignored'], relation_alias='o') }}
+from {{ builtins.source('erp', 'orders') }} o
+{% for col in dbt_utils.get_filtered_columns_in_relation(source('erp', 'orders'), ['ignored']) -%}
+{{ col }}{% if not loop.last %},{% endif %}
+{% endfor %}
+{% if flags.FULL_REFRESH %}full{% else %}incremental{% endif %}
+`,
+  });
+  const full = compileModel("starred", project, { ...DEFAULT_SETTINGS, incremental: false });
+  assert.match(full.sql, /o\.`order_id`/);
+  assert.match(full.sql, /o\.`status`/);
+  assert.doesNotMatch(full.sql, /ignored/);
+  assert.match(full.sql, /full/);
+  assert.doesNotMatch(full.sql, /dbt_utils/);
+  const incremental = compileModel("starred", project, { ...DEFAULT_SETTINGS, incremental: true });
+  assert.match(incremental.sql, /incremental/);
+  assert.doesNotMatch(incremental.sql, /\bfull\b/);
+});
+
 test("jinja string escapes become real whitespace", () => {
   const project = sampleProject();
   project.models.push({

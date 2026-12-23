@@ -1334,8 +1334,48 @@ function relationFromArgs(ctx: Ctx, args: { pos: Val[]; named: Record<string, Va
   return relationVal(ctx, database, schema, identifier, undefined, undefined, stamped);
 }
 
+function stringList(value: Val | undefined): string[] {
+  if (!value || value.t === "null") return [];
+  if (value.t === "list") return value.v.map((item) => valText(item)).filter(Boolean);
+  const text = valText(value);
+  return text ? [text] : [];
+}
+
+function relationAlias(from: Val | undefined, alias: Val | undefined): string {
+  if (!alias || alias.t === "null" || (alias.t === "bool" && !alias.v)) return "";
+  if (alias.t === "bool") return from?.t === "relation" ? from.identifier : "";
+  return valText(alias);
+}
+
+function renderUtilsColumns(fn: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val | null {
+  const from = args.named.from ?? args.pos[0];
+  const declared = declaredColumns(ctx, from);
+  if (!declared) return null;
+  const except = new Set(stringList(args.named.except ?? args.pos[1]).map((name) => name.toLowerCase()));
+  const names = declared.names.filter((name) => !except.has(name.toLowerCase()));
+  const where = declared.label.includes(".") ? mention("source", declared.label) : mention("model", declared.label);
+  warnOnce(ctx, `Uses the ${names.length} columns declared on ${where}.`);
+  if (fn === "dbt_utils.star") {
+    const prefix = valText(args.named.prefix ?? { t: "str", v: "" });
+    const suffix = valText(args.named.suffix ?? { t: "str", v: "" });
+    const quote = args.named.quote_identifiers ? truthy(args.named.quote_identifiers) : true;
+    const alias = relationAlias(from, args.named.relation_alias);
+    const sql = names
+      .map((name) => {
+        const ident = `${prefix}${name}${suffix}`;
+        const quoted = quote ? quoteIdent(ctx.settings.dialect, ident) : ident;
+        return alias ? `${alias}.${quoted}` : quoted;
+      })
+      .join(",\n");
+    return { t: "sql", v: sql || "*" };
+  }
+  return { t: "list", v: names.map((name) => ({ t: "str", v: name })) };
+}
+
 function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
-  const fn = name.toLowerCase();
+  let fn = name.toLowerCase();
+  if (fn.startsWith("builtins.")) fn = fn.slice("builtins.".length);
+  else if (fn.startsWith("dbt.")) fn = fn.slice("dbt.".length);
   if (fn === "config") {
     applyConfig(ctx, args.named);
     return { t: "sql", v: "" };
@@ -1462,6 +1502,10 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
   }
   if (fn === "this") return thisRelation(ctx);
+  if (fn === "dbt_utils.star" || fn === "dbt_utils.get_filtered_columns_in_relation") {
+    const rendered = renderUtilsColumns(fn, args, ctx);
+    if (rendered) return rendered;
+  }
   const method = callMethod(name, args, ctx);
   if (method) return method;
   const macro = findMacro(name, ctx);
@@ -1490,6 +1534,11 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (n in ctx.scope) return ctx.scope[n];
     if (n === "target") return { t: "str", v: ctx.settings.targetName };
     throw new ParseError(`unknown name '${n}'`);
+  }
+  if (parts[0] === "flags") {
+    const field = (parts[1] ?? "").toUpperCase();
+    if (field === "FULL_REFRESH") return { t: "bool", v: !ctx.settings.incremental };
+    throw new ParseError(`unknown flags.${parts[1] ?? ""}`);
   }
   if (parts[0] === "target") {
     const field = parts[1];
