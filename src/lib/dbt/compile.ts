@@ -98,6 +98,7 @@ type Val =
   | { t: "null" }
   | { t: "list"; v: Val[] }
   | { t: "map"; v: { key: string; value: Val }[] }
+  | { t: "relation"; database: string; schema: string; identifier: string; config: Val; meta: Val; rendered: string }
   | { t: "sql"; v: string };
 
 type Tok = {
@@ -302,6 +303,8 @@ function stringify(v: Val): string {
       return v.v.map(stringify).join(", ");
     case "map":
       return v.v.map((entry) => `${entry.key}: ${stringify(entry.value)}`).join(", ");
+    case "relation":
+      return v.rendered;
   }
 }
 
@@ -320,6 +323,8 @@ function truthy(v: Val): boolean {
       return v.v.length > 0;
     case "map":
       return v.v.length > 0;
+    case "relation":
+      return true;
   }
 }
 
@@ -329,10 +334,82 @@ function valText(v: Val): string {
   if (v.t === "bool") return v.v ? "true" : "false";
   if (v.t === "null") return "";
   if (v.t === "map") return v.v.map((entry) => `${entry.key}: ${valText(entry.value)}`).join(", ");
+  if (v.t === "relation") return v.rendered;
   return v.v.map(valText).join(", ");
 }
 
 class ParseError extends Error {}
+
+class MacroReturn {
+  value: Val;
+  constructor(value: Val) {
+    this.value = value;
+  }
+}
+
+function mapVal(entries: [string, Val][]): Val {
+  return { t: "map", v: entries.map(([key, value]) => ({ key, value })) };
+}
+
+function relationVal(ctx: Ctx, database: string, schema: string, identifier: string, config?: Val, meta?: Val): Val {
+  return {
+    t: "relation",
+    database,
+    schema,
+    identifier,
+    config: config ?? mapVal([]),
+    meta: meta ?? mapVal([]),
+    rendered: relationFor(ctx, database, schema, identifier),
+  };
+}
+
+function attrOf(value: Val, field: string): Val {
+  if (value.t === "map") return value.v.find((entry) => entry.key === field)?.value ?? { t: "null" };
+  if (value.t === "relation") {
+    if (field === "database" || field === "catalog") return { t: "str", v: value.database };
+    if (field === "schema") return { t: "str", v: value.schema };
+    if (field === "identifier" || field === "name" || field === "table") return { t: "str", v: value.identifier };
+    if (field === "config") return value.config;
+    if (field === "meta") return value.meta;
+  }
+  return { t: "null" };
+}
+
+function configMap(ctx: Ctx): Val {
+  const config = ctx.config;
+  const entries: [string, Val][] = [
+    ["materialized", { t: "str", v: config.materialized }],
+    ["unique_key", config.uniqueKey ? { t: "str", v: config.uniqueKey } : { t: "null" }],
+    ["schema", config.schema ? { t: "str", v: config.schema } : { t: "null" }],
+    ["alias", config.alias ? { t: "str", v: config.alias } : { t: "null" }],
+    ["incremental_strategy", config.incrementalStrategy ? { t: "str", v: config.incrementalStrategy } : { t: "null" }],
+    ["tags", { t: "list", v: config.tags.map((tag) => ({ t: "str", v: tag })) }],
+  ];
+  for (const extra of config.extras) entries.push([extra.key, { t: "str", v: extra.value }]);
+  return mapVal(entries);
+}
+
+function graphMap(ctx: Ctx): Val {
+  const entries: [string, Val][] = [];
+  for (const source of ctx.sources) {
+    const node = mapVal([
+      ["name", { t: "str", v: source.table }],
+      ["source_name", { t: "str", v: source.source }],
+      ["identifier", { t: "str", v: source.identifier || source.table }],
+      ["schema", { t: "str", v: source.schema }],
+      ["database", { t: "str", v: source.database }],
+      ["description", { t: "str", v: source.description }],
+      ["meta", mapVal([])],
+      ["config", mapVal([["enabled", { t: "bool", v: true }]])],
+    ]);
+    entries.push([`source.${ctx.projectName}.${source.source}.${source.table}`, node]);
+    entries.push([`source:${ctx.projectName}:${source.source}:${source.table}`, node]);
+  }
+  return mapVal([
+    ["sources", mapVal(entries)],
+    ["nodes", mapVal([])],
+  ]);
+}
 
 class Parser {
   i = 0;
@@ -699,6 +776,7 @@ function canonical(v: Val): string {
   if (v.t === "num") return `n:${v.v}`;
   if (v.t === "list") return `l:${v.v.map(canonical).join("|")}`;
   if (v.t === "map") return `m:${v.v.map((entry) => `${entry.key}=${canonical(entry.value)}`).join("|")}`;
+  if (v.t === "relation") return `r:${v.database}.${v.schema}.${v.identifier}`;
   return `s:${v.t === "str" ? v.v : v.v}`;
 }
 
@@ -835,7 +913,12 @@ function expandMacro(macro: MacroDef, args: { pos: Val[]; named: Record<string, 
   });
   const child: Ctx = { ...ctx, scope, macroDepth: ctx.macroDepth + 1, loop: null };
   const buf = { out: "" };
-  renderUntil({ buf, i: 0 }, lex(macro.body), child, new Set());
+  try {
+    renderUntil({ buf, i: 0 }, lex(macro.body), child, new Set());
+  } catch (err) {
+    if (err instanceof MacroReturn) return err.value;
+    throw err;
+  }
   return { t: "sql", v: buf.out.trim() };
 }
 
@@ -846,6 +929,34 @@ function surrogate(cols: string[], dialect: Dialect): string {
   if (dialect === "databricks") return `md5(concat_ws('-', ${casts.join(", ")}))`;
   if (dialect === "bigquery") return `to_hex(md5(concat(${casts.join(", ")})))`;
   return `md5(${casts.join(" || '-' || ")})`;
+}
+
+function callMethod(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val | null {
+  const parts = name.split(".");
+  if (parts.length < 2) return null;
+  const method = parts[parts.length - 1].toLowerCase();
+  if (!["get", "keys", "values", "items", "append"].includes(method)) return null;
+  let receiver: Val;
+  try {
+    receiver = resolvePath(parts.slice(0, -1), ctx);
+  } catch {
+    return null;
+  }
+  if (method === "append" && receiver.t === "list") {
+    receiver.v.push(args.pos[0] ?? { t: "null" });
+    return { t: "null" };
+  }
+  if (method === "get") {
+    const key = valText(args.pos[0] ?? { t: "str", v: "" });
+    const fallback = args.pos[1] ?? { t: "null" };
+    if (receiver.t === "map") return receiver.v.find((entry) => entry.key === key)?.value ?? fallback;
+    const field = attrOf(receiver, key);
+    return field.t === "null" ? fallback : field;
+  }
+  if (receiver.t !== "map") return { t: "list", v: [] };
+  if (method === "keys") return { t: "list", v: receiver.v.map((entry) => ({ t: "str", v: entry.key })) };
+  if (method === "values") return { t: "list", v: receiver.v.map((entry) => entry.value) };
+  return { t: "list", v: receiver.v.map((entry) => ({ t: "list", v: [{ t: "str", v: entry.key }, entry.value] })) };
 }
 
 function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
@@ -872,7 +983,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const schema = known?.schema || ctx.settings.schema;
     const database = known?.database || ctx.settings.database;
     const ident = known?.alias || model;
-    return { t: "sql", v: relationFor(ctx, database, schema, ident) };
+    return relationVal(ctx, database, schema, ident);
   }
   if (fn === "source") {
     const source = valText(args.pos[0] ?? { t: "str", v: "" });
@@ -884,7 +995,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const database = found?.database || ctx.settings.database;
     const schema = found?.schema || source;
     const ident = found?.identifier || found?.table || table;
-    return { t: "sql", v: relationFor(ctx, database, schema, ident) };
+    return relationVal(ctx, database, schema, ident);
   }
   if (fn === "var") {
     const key = valText(args.pos[0] ?? { t: "str", v: "" });
@@ -918,6 +1029,19 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     warnOnce(ctx, "adapter.get_columns_in_relation() needs the warehouse, so no columns are listed.");
     return { t: "list", v: [] };
   }
+  if (fn === "adapter.quote") {
+    return { t: "sql", v: quoteIdent(ctx.settings.dialect, valText(args.pos[0] ?? { t: "str", v: "" })) };
+  }
+  if (fn === "exceptions.raise_compiler_error" || fn === "exceptions.warn") {
+    const message = valText(args.pos[0] ?? { t: "str", v: "" });
+    warnOnce(ctx, message || `${name}() was called.`);
+    return { t: "sql", v: "" };
+  }
+  if (fn === "log" || fn === "return") {
+    if (fn === "return") throw new MacroReturn(args.pos[0] ?? { t: "sql", v: "" });
+    return { t: "sql", v: "" };
+  }
+  if (fn === "namespace") return mapVal(Object.entries(args.named));
   if (fn === "run_started_at.strftime" || fn.endsWith(".strftime")) {
     const format = valText(args.pos[0] ?? { t: "str", v: "%Y-%m-%d %H:%M:%S" });
     warnOnce(ctx, "run_started_at is dbt's run clock. Strand uses 2026-01-01 00:00:00.");
@@ -930,7 +1054,9 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!cols.length) throw new ParseError("surrogate_key list is empty");
     return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
   }
-  if (fn === "this") return { t: "sql", v: currentRelation(ctx) };
+  if (fn === "this") return relationVal(ctx, ctx.config.database || ctx.settings.database, ctx.config.schema || ctx.settings.schema, ctx.config.alias || ctx.current);
+  const method = callMethod(name, args, ctx);
+  if (method) return method;
   const macro = findMacro(name, ctx);
   if (macro) return expandMacro(macro, args, ctx);
   warnOnce(ctx, `${name}() is a project macro, so Strand leaves the call in place.`);
@@ -945,6 +1071,9 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (n === "none" || n === "None" || n === "null" || n === "Null") return { t: "null" };
     if (n === "this") return { t: "sql", v: currentRelation(ctx) };
     if (n === "execute") return { t: "bool", v: true };
+    if (n === "project_name") return { t: "str", v: ctx.projectName };
+    if (n === "config") return configMap(ctx);
+    if (n === "graph") return graphMap(ctx);
     if (n === "invocation_id") {
       warnOnce(ctx, "invocation_id is assigned when dbt runs. Strand uses strand.");
       return { t: "str", v: "strand" };
@@ -973,7 +1102,11 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (field === "index0") return { t: "num", v: ctx.loop.index0 };
     throw new ParseError(`unknown loop.${field}`);
   }
-  if (parts[0] in ctx.scope) throw new ParseError(`cannot read ${parts.join(".")}`);
+  if (parts[0] === "graph" || parts[0] === "config" || parts[0] in ctx.scope) {
+    let current = resolvePath([parts[0]], ctx);
+    for (const field of parts.slice(1)) current = attrOf(current, field);
+    return current;
+  }
   throw new ParseError(`unknown name '${parts.join(".")}'`);
 }
 
@@ -989,6 +1122,7 @@ function evalSafe(expr: string, ctx: Ctx): Val {
   try {
     return evalExpr(expr, ctx);
   } catch (err) {
+    if (err instanceof MacroReturn) throw err;
     const msg = err instanceof Error ? err.message : "parse error";
     ctx.warnings.push(`Could not compile {{ ${expr.trim()} }}: ${msg}.`);
     return { t: "sql", v: `/* unresolved: ${expr.trim().replace(/\*\//g, "")} */` };
@@ -1031,6 +1165,11 @@ function renderUntil(st: St, toks: Tok[], ctx: Ctx, stop: Set<string>): string {
       }
       if (w === "set") {
         handleSet(st, toks, ctx);
+        continue;
+      }
+      if (w === "do") {
+        st.i++;
+        evalSafe(tok.text.replace(/^do\b/i, "").trim(), ctx);
         continue;
       }
       if (w === "elif" || w === "else" || w === "endif" || w === "endfor" || w === "endset") {
@@ -1131,11 +1270,13 @@ function handleFor(st: St, toks: Tok[], ctx: Ctx) {
   const listVal = evalSafe(list, ctx);
   const body = captureUntil(st, toks, new Set(["endfor"]));
   if (st.i < toks.length && firstWord(toks[st.i].text) === "endfor") st.i++;
-  if (listVal.t !== "list") {
+  const listItems =
+    listVal.t === "list" ? listVal.v : listVal.t === "map" ? listVal.v.map((entry) => ({ t: "str" as const, v: entry.key })) : null;
+  if (!listItems) {
     ctx.warnings.push(`for ${itemName} expected a list.`);
     return;
   }
-  const items = listVal.v.filter((item) => {
+  const items = listItems.filter((item) => {
     if (!filter) return true;
     const child: Ctx = { ...ctx, scope: { ...ctx.scope, [itemName]: item }, loop: null };
     return truthy(evalSafe(filter, child));
@@ -1291,7 +1432,12 @@ export function compileModel(modelName: string, project: Project, settings: Comp
   ctx.config = models.get(modelName) ?? EMPTY_CONFIG();
   const toks = lex(sql);
   const buf = { out: "" };
-  renderUntil({ buf, i: 0 }, toks, ctx, new Set());
+  try {
+    renderUntil({ buf, i: 0 }, toks, ctx, new Set());
+  } catch (err) {
+    if (!(err instanceof MacroReturn)) throw err;
+    buf.out = stringify(err.value);
+  }
   const scanned = scanDependencies(sql);
   for (const ref of scanned.refs) ctx.refs.add(ref);
   for (const ext of scanned.packages) {
@@ -1325,7 +1471,12 @@ export function renderSnippet(
 ): { text: string; warnings: string[] } {
   const ctx = makeCtx("", { name: "", models: [], sources: [], vars }, settings, new Map());
   const buf = { out: "" };
-  renderUntil({ buf, i: 0 }, lex(text), ctx, new Set());
+  try {
+    renderUntil({ buf, i: 0 }, lex(text), ctx, new Set());
+  } catch (err) {
+    if (!(err instanceof MacroReturn)) throw err;
+    buf.out = stringify(err.value);
+  }
   return { text: buf.out.trim(), warnings: [...new Set(ctx.warnings)] };
 }
 

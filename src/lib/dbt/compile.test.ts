@@ -234,3 +234,49 @@ select
   assert.ok(compiled.warnings.some((warning) => warning.includes("get_columns_in_relation")));
   assert.ok(!compiled.warnings.some((warning) => warning.includes("expected )") || warning.includes("expected a list") || warning.includes("Could not compile")));
 });
+
+test("dbt relation fields, graph lookup, do, and return compile", () => {
+  const project = sampleProject();
+  project.macros = [
+    {
+      name: "silver_cdc",
+      params: [
+        { name: "source_name" },
+        { name: "table_name" },
+      ],
+      body: `{% set src = source(source_name, table_name) %}
+{% set key = 'source:' ~ project_name ~ ':' ~ source_name ~ ':' ~ table_name %}
+{% set node = graph.sources.get(key) %}
+{% set ns = namespace(items=[]) %}
+{% do ns.items.append(src.identifier) %}
+{% for item in ns.items %}
+{{ item }}
+{% endfor %}
+select {{ src.database }}.{{ src.schema }}.{{ node.identifier }}
+{% do exceptions.raise_compiler_error('checked ' ~ source_name) %}
+{{ return(src.schema) }}
+leftover
+`,
+    },
+  ];
+  project.models.push({
+    name: "silver_event",
+    description: "",
+    sql: `{{ config(materialized='incremental') }}
+{{ silver_cdc('erp', 'orders') }}
+{% set cols = adapter.get_columns_in_relation(this) %}
+{% for col in cols %}missing{% endfor %}
+{{ config.get('materialized') }}
+{{ adapter.quote('orders') }}
+`,
+  });
+  const compiled = compileModel("silver_event", project, { ...DEFAULT_SETTINGS });
+  assert.match(compiled.sql, /bronze_erp/);
+  assert.match(compiled.sql, /`orders`/);
+  assert.match(compiled.sql, /incremental/);
+  assert.doesNotMatch(compiled.sql, /leftover/);
+  assert.doesNotMatch(compiled.sql, /raise_compiler_error/);
+  assert.ok(compiled.warnings.some((warning) => warning.includes("checked erp")));
+  assert.ok(!compiled.warnings.some((warning) => warning.includes("expected a list") || warning.includes("unknown name") || warning.includes("cannot read") || warning.includes("{% do %}")));
+});
+
