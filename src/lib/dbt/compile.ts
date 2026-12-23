@@ -101,6 +101,7 @@ type Val =
   | { t: "list"; v: Val[] }
   | { t: "map"; v: { key: string; value: Val }[] }
   | { t: "relation"; database: string; schema: string; identifier: string; config: Val; meta: Val; rendered: string; columns?: string[] }
+  | { t: "error"; v: string }
   | { t: "sql"; v: string };
 
 type Tok = {
@@ -318,6 +319,8 @@ function stringify(v: Val): string {
       return v.v.map((entry) => `${entry.key}: ${stringify(entry.value)}`).join(", ");
     case "relation":
       return v.rendered;
+    case "error":
+      return v.v;
   }
 }
 
@@ -338,6 +341,8 @@ function truthy(v: Val): boolean {
       return v.v.length > 0;
     case "relation":
       return true;
+    case "error":
+      return false;
   }
 }
 
@@ -348,6 +353,7 @@ function valText(v: Val): string {
   if (v.t === "null") return "";
   if (v.t === "map") return v.v.map((entry) => `${entry.key}: ${valText(entry.value)}`).join(", ");
   if (v.t === "relation") return v.rendered;
+  if (v.t === "error") return "";
   return v.v.map(valText).join(", ");
 }
 
@@ -836,6 +842,7 @@ function canonical(v: Val): string {
   if (v.t === "list") return `l:${v.v.map(canonical).join("|")}`;
   if (v.t === "map") return `m:${v.v.map((entry) => `${entry.key}=${canonical(entry.value)}`).join("|")}`;
   if (v.t === "relation") return `r:${v.database}.${v.schema}.${v.identifier}`;
+  if (v.t === "error") return `e:${v.v}`;
   return `s:${v.t === "str" ? v.v : v.v}`;
 }
 
@@ -1306,7 +1313,7 @@ function evalSafe(expr: string, ctx: Ctx): Val {
     if (err instanceof MacroReturn) throw err;
     const msg = err instanceof Error ? err.message : "parse error";
     note(ctx, msg);
-    return { t: "sql", v: `/* unresolved: ${expr.trim().replace(/\*\//g, "")} */` };
+    return { t: "error", v: `/* unresolved: ${expr.trim().replace(/\*\//g, "")} */` };
   } finally {
     ctx.noteJinja = prev;
   }
@@ -1453,8 +1460,8 @@ function unpackLoop(names: string[], item: Val): Scope {
 function handleFor(st: St, toks: Tok[], ctx: Ctx) {
   const tok = toks[st.i];
   st.i++;
-  const header = tok.text.replace(/\s+/g, " ").trim();
-  const parsed = /^for\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+in\s+([\s\S]+)$/i.exec(tok.text.trim());
+  const header = tok.text.replace(/\s+/g, " ").trim().replace(/\s+recursive$/i, "");
+  const parsed = /^for\s+\(?\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*,?\s*\)?\s+in\s+([\s\S]+)$/i.exec(header);
   if (!parsed) {
     note(ctx, "Could not read this loop.", `{% ${header} %}`);
     captureUntil(st, toks, new Set(["endfor"]));

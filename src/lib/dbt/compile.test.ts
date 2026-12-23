@@ -338,4 +338,24 @@ union all{% endif %}
   assert.ok(!compiled.warnings.some((warning) => warning.includes("expected )") || warning.includes("unknown name") || warning.includes("outside for") || warning.includes("Could not read")));
 });
 
+test("parenthesized for targets bind, and a failed if stays out of the SQL", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "associate_map",
+    description: "",
+    sql: `{% for (system, schema, model) in [('WORKDAY', 'associate', 'slv_workday_associate')] %}
+select '{{ system }}' as system_namespace, '{{ schema }}' as schema, {{ ref(model) }} as model_rel
+{% endfor %}
+{% if not loop.last %}union all{% else %}select 1{% endif %}
+`,
+  });
+  const compiled = compileModel("associate_map", project, { ...DEFAULT_SETTINGS });
+  assert.match(compiled.sql, /'WORKDAY'/);
+  assert.match(compiled.sql, /slv_workday_associate/);
+  assert.match(compiled.sql, /select 1/);
+  assert.doesNotMatch(compiled.sql, /union all/);
+  assert.ok(compiled.warnings.some((warning) => warning.includes("loop used outside for")));
+});
+
+
 
