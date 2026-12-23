@@ -177,6 +177,28 @@ test("macros and docs expand, and models past the cap stay searchable", () => {
   assert.ok(!named.warnings.some((warning) => warning.includes("lead_nk")));
 });
 
+test("installed package macros expand and package models stay out", () => {
+  const loaded = projectFromFiles(
+    [
+      { path: "dbt_project.yml", text: "name: northline\n" },
+      { path: "packages.yml", text: "packages:\n  - package: dbt-labs/dbt_utils\n" },
+      {
+        path: "dbt_packages/dbt_utils/macros/star.sql",
+        text: "{% macro star(from) %}{{ from }}.*{% endmacro %}\n",
+      },
+      { path: "dbt_packages/dbt_utils/models/skip.sql", text: "select 9 as nope\n" },
+      { path: "models/use_star.sql", text: "select {{ star('orders') }}\n" },
+    ],
+    { kind: "folder", label: "demo" },
+  );
+  assert.equal(loaded.project.models.some((model) => model.name === "skip"), false);
+  assert.equal(loaded.project.macros?.some((macro) => macro.name === "star" && macro.package === "dbt_utils"), true);
+  assert.ok(loaded.issues.some((issue) => issue.includes("Loaded 1 macros")));
+  const compiled = compileModel("use_star", loaded.project, { ...DEFAULT_SETTINGS, database: loaded.database, schema: loaded.schema });
+  assert.match(compiled.sql, /orders\.\*/);
+  assert.ok(!compiled.warnings.some((warning) => warning.includes("star")));
+});
+
 test("pickSqlFiles takes a model from every directory before filling one", () => {
   const picked = pickSqlFiles(
     [
@@ -216,10 +238,16 @@ test("readDirectory walks nested folders and skips package builds", async () => 
         nested: dir("nested", { "b.sql": file("b.sql", "select 2") }),
       }),
     }),
+    dbt_packages: dir("dbt_packages", {
+      dbt_utils: dir("dbt_utils", {
+        macros: dir("macros", { "star.sql": file("star.sql", "{% macro star() %}1{% endmacro %}") }),
+        models: dir("models", { "no.sql": file("no.sql", "select 9") }),
+      }),
+    }),
   });
   const files = await readDirectory(tree, "pilot");
   assert.deepEqual(
     files.map((item) => item.path).sort(),
-    ["pilot/dbt_project.yml", "pilot/models/bronze/a.sql", "pilot/models/silver/nested/b.sql"],
+    ["pilot/dbt_packages/dbt_utils/macros/star.sql", "pilot/dbt_project.yml", "pilot/models/bronze/a.sql", "pilot/models/silver/nested/b.sql"],
   );
 });

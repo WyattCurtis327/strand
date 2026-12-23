@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { compileModel, inferLayer, isReadOnlyProject, LAYER_LABEL } from "@/lib/dbt/compile";
+import { compileModel, inferLayer, isReadOnlyProject, LAYER_LABEL, splitCompileNote } from "@/lib/dbt/compile";
 import { useStrand } from "@/lib/dbt/store";
 import { SqlText } from "./sql-text";
 import { Button, useCopy } from "./ui";
@@ -65,15 +65,26 @@ export function CompileView() {
           <div className="min-h-64 flex-1 overflow-auto md:min-h-0">
             <SqlText sql={compiled.sql || "-- nothing compiled"} label="Compiled SQL" />
           </div>
-          {compiled.warnings.length ? (
-            <ul className="border-t border-border px-4 py-3 text-sm text-muted">
-              {compiled.warnings.map((warning) => (
-                <li key={warning}>{warning}</li>
-              ))}
-            </ul>
-          ) : null}
+          {compiled.warnings.length ? <CompileNotes warnings={compiled.warnings} pane /> : null}
         </section>
       </div>
     </div>
+  );
+}
+
+export function CompileNotes({ warnings, pane = false }: { warnings: string[]; pane?: boolean }) {
+  if (!warnings.length) return null;
+  return (
+    <ul className={pane ? "max-h-52 overflow-auto border-t border-border px-4 py-1 text-sm text-muted" : "mt-3 space-y-3 text-sm text-muted"}>
+      {warnings.map((warning) => {
+        const note = splitCompileNote(warning);
+        return (
+          <li key={warning} className={pane ? "border-b border-border py-2 last:border-b-0" : ""}>
+            {note.jinja ? <p className="font-mono text-xs leading-relaxed text-fg">{note.jinja}</p> : null}
+            <p className={note.jinja ? "mt-1 leading-relaxed" : "leading-relaxed"}>{note.message}</p>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

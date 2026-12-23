@@ -3,6 +3,7 @@ import { documentModel, toMarkdown } from "@/lib/dbt/analyze";
 import { compileModel, isReadOnlyProject } from "@/lib/dbt/compile";
 import { lineageIntro } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
+import { CompileNotes } from "./compile-view";
 import { Button, controlClass, cx, useCopy } from "./ui";
 
 export function DocsView() {
@@ -219,11 +220,7 @@ export function DocsView() {
       {doc.warnings.length ? (
         <>
           <h2 className="mt-8 text-lg font-medium tracking-tight">Compile notes</h2>
-          <ul className="mt-3 space-y-2 text-sm text-muted">
-            {doc.warnings.map((warning) => (
-              <li key={warning}>{warning}</li>
-            ))}
-          </ul>
+          <CompileNotes warnings={doc.warnings} />
         </>
       ) : null}
 

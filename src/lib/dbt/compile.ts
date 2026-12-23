@@ -43,6 +43,8 @@ export type MacroDef = {
   name: string;
   params: { name: string; defaultSql?: string }[];
   body: string;
+  /** Set when the macro was read from an installed package, such as dbt_utils. */
+  package?: string;
 };
 
 export type ProjectReference = {
@@ -98,7 +100,7 @@ type Val =
   | { t: "null" }
   | { t: "list"; v: Val[] }
   | { t: "map"; v: { key: string; value: Val }[] }
-  | { t: "relation"; database: string; schema: string; identifier: string; config: Val; meta: Val; rendered: string }
+  | { t: "relation"; database: string; schema: string; identifier: string; config: Val; meta: Val; rendered: string; columns?: string[] }
   | { t: "sql"; v: string };
 
 type Tok = {
@@ -129,6 +131,10 @@ type Ctx = {
   macros: MacroDef[];
   docs: Map<string, string>;
   macroDepth: number;
+  /** Jinja currently being compiled, so a note can name its source. */
+  noteJinja: string;
+  /** Column names declared in YAML, by model name. */
+  columns: Map<string, string[]>;
 };
 
 const EMPTY_CONFIG = (): ModelConfig => ({
@@ -287,6 +293,13 @@ function currentRelation(ctx: Ctx): string {
   return relationFor(ctx, database, schema, name);
 }
 
+function thisRelation(ctx: Ctx): Val {
+  const schema = ctx.config.schema || ctx.settings.schema;
+  const database = ctx.config.database || ctx.settings.database;
+  const name = ctx.config.alias || ctx.current;
+  return relationVal(ctx, database, schema, name, undefined, undefined, ctx.columns.get(ctx.current));
+}
+
 function stringify(v: Val): string {
   switch (v.t) {
     case "str":
@@ -351,7 +364,15 @@ function mapVal(entries: [string, Val][]): Val {
   return { t: "map", v: entries.map(([key, value]) => ({ key, value })) };
 }
 
-function relationVal(ctx: Ctx, database: string, schema: string, identifier: string, config?: Val, meta?: Val): Val {
+function relationVal(
+  ctx: Ctx,
+  database: string,
+  schema: string,
+  identifier: string,
+  config?: Val,
+  meta?: Val,
+  columns?: string[],
+): Val {
   return {
     t: "relation",
     database,
@@ -360,6 +381,7 @@ function relationVal(ctx: Ctx, database: string, schema: string, identifier: str
     config: config ?? mapVal([]),
     meta: meta ?? mapVal([]),
     rendered: relationFor(ctx, database, schema, identifier),
+    ...(columns?.length ? { columns } : {}),
   };
 }
 
@@ -562,12 +584,12 @@ class Parser {
       this.skip();
       if (this.peek() !== ")") throw new ParseError("expected )");
       this.i++;
-      return this.parseFilters(v);
+      return this.parseTrailer(v);
     }
-    if (c === "[") return this.parseFilters(this.parseList());
-    if (c === "{") return this.parseFilters(this.parseDict());
-    if (c === "'" || c === '"') return this.parseFilters({ t: "str", v: this.parseString() });
-    if (/[0-9]/.test(c)) return this.parseFilters({ t: "num", v: this.parseNumber() });
+    if (c === "[") return this.parseTrailer(this.parseList());
+    if (c === "{") return this.parseTrailer(this.parseDict());
+    if (c === "'" || c === '"') return this.parseTrailer({ t: "str", v: this.parseString() });
+    if (/[0-9]/.test(c)) return this.parseTrailer({ t: "num", v: this.parseNumber() });
     if (/[A-Za-z_]/.test(c)) {
       const parts = [this.parseIdent()];
       while (true) {
@@ -581,11 +603,30 @@ class Parser {
       this.skip();
       if (this.peek() === "(") {
         const args = this.parseArgs();
-        return this.parseFilters(callFn(parts.join("."), args, this.ctx));
+        return this.parseTrailer(callFn(parts.join("."), args, this.ctx));
       }
-      return this.parseFilters(resolvePath(parts, this.ctx));
+      return this.parseTrailer(resolvePath(parts, this.ctx));
     }
     throw new ParseError(`unexpected '${c || "end"}'`);
+  }
+
+  parseTrailer(v: Val): Val {
+    while (true) {
+      this.skip();
+      if (this.peek() !== ".") break;
+      const next = this.s[this.i + 1] ?? "";
+      if (!/[A-Za-z_]/.test(next)) break;
+      this.i++;
+      const field = this.parseIdent();
+      this.skip();
+      if (this.peek() === "(") {
+        const args = this.parseArgs();
+        v = applyMethod(v, field, args);
+        continue;
+      }
+      v = attrOf(v, field);
+    }
+    return this.parseFilters(v);
   }
 
   parseFilters(v: Val): Val {
@@ -858,8 +899,24 @@ function applyConfig(ctx: Ctx, named: Record<string, Val>) {
   }
 }
 
+function note(ctx: Ctx, message: string, jinja?: string) {
+  const source = (jinja ?? ctx.noteJinja).replace(/\s+/g, " ").trim();
+  const line = source ? `${source} — ${message}` : message;
+  if (!ctx.warnings.includes(line)) ctx.warnings.push(line);
+}
+
 function warnOnce(ctx: Ctx, message: string) {
-  if (!ctx.warnings.includes(message)) ctx.warnings.push(message);
+  if (ctx.warnings.some((line) => line === message || line.endsWith(` — ${message}`))) return;
+  note(ctx, message);
+}
+
+export function splitCompileNote(warning: string): { jinja: string; message: string } {
+  const mark = " — ";
+  const at = warning.indexOf(mark);
+  if (at <= 0) return { jinja: "", message: warning };
+  const jinja = warning.slice(0, at);
+  if (!jinja.startsWith("{{") && !jinja.startsWith("{%")) return { jinja: "", message: warning };
+  return { jinja, message: warning.slice(at + mark.length) };
 }
 
 function sqlArg(v: Val): string {
@@ -892,7 +949,12 @@ function strftime(format: string): string {
 
 function findMacro(name: string, ctx: Ctx): MacroDef | undefined {
   const short = name.split(".").pop()?.toLowerCase() ?? name.toLowerCase();
-  return ctx.macros.find((macro) => macro.name.toLowerCase() === name.toLowerCase() || macro.name.toLowerCase() === short);
+  const called = name.toLowerCase();
+  return ctx.macros.find((macro) => {
+    const own = macro.name.toLowerCase();
+    if (own === called || own === short) return true;
+    return Boolean(macro.package) && `${macro.package?.toLowerCase()}.${own}` === called;
+  });
 }
 
 function bindMacroArg(param: MacroDef["params"][number], args: { pos: Val[]; named: Record<string, Val> }, index: number, ctx: Ctx): Val {
@@ -931,16 +993,45 @@ function surrogate(cols: string[], dialect: Dialect): string {
   return `md5(${casts.join(" || '-' || ")})`;
 }
 
+function applyMethod(receiver: Val, method: string, args: { pos: Val[]; named: Record<string, Val> }): Val {
+  const name = method.toLowerCase();
+  if (name === "render") {
+    if (receiver.t === "relation") return { t: "sql", v: receiver.rendered };
+    return { t: "sql", v: stringify(receiver) };
+  }
+  if (name === "append" && receiver.t === "list") {
+    receiver.v.push(args.pos[0] ?? { t: "null" });
+    return { t: "null" };
+  }
+  if (name === "get") {
+    const key = valText(args.pos[0] ?? { t: "str", v: "" });
+    const fallback = args.pos[1] ?? { t: "null" };
+    if (receiver.t === "map") return receiver.v.find((entry) => entry.key === key)?.value ?? fallback;
+    const field = attrOf(receiver, key);
+    return field.t === "null" ? fallback : field;
+  }
+  if (receiver.t === "map" && name === "keys") return { t: "list", v: receiver.v.map((entry) => ({ t: "str", v: entry.key })) };
+  if (receiver.t === "map" && name === "values") return { t: "list", v: receiver.v.map((entry) => entry.value) };
+  if (receiver.t === "map" && name === "items") {
+    return { t: "list", v: receiver.v.map((entry) => ({ t: "list", v: [{ t: "str", v: entry.key }, entry.value] })) };
+  }
+  return { t: "sql", v: `${stringify(receiver)}.${method}(${args.pos.map(sqlArg).join(", ")})` };
+}
+
 function callMethod(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val | null {
   const parts = name.split(".");
   if (parts.length < 2) return null;
   const method = parts[parts.length - 1].toLowerCase();
-  if (!["get", "keys", "values", "items", "append"].includes(method)) return null;
+  if (!["get", "keys", "values", "items", "append", "render"].includes(method)) return null;
   let receiver: Val;
   try {
     receiver = resolvePath(parts.slice(0, -1), ctx);
   } catch {
     return null;
+  }
+  if (method === "render") {
+    if (receiver.t === "relation") return { t: "sql", v: receiver.rendered };
+    return { t: "sql", v: stringify(receiver) };
   }
   if (method === "append" && receiver.t === "list") {
     receiver.v.push(args.pos[0] ?? { t: "null" });
@@ -959,6 +1050,57 @@ function callMethod(name: string, args: { pos: Val[]; named: Record<string, Val>
   return { t: "list", v: receiver.v.map((entry) => ({ t: "list", v: [{ t: "str", v: entry.key }, entry.value] })) };
 }
 
+function columnObjects(names: string[]): Val {
+  return {
+    t: "list",
+    v: names.filter(Boolean).map((name) =>
+      mapVal([
+        ["name", { t: "str", v: name }],
+        ["column", { t: "str", v: name }],
+        ["dtype", { t: "str", v: "string" }],
+        ["data_type", { t: "str", v: "string" }],
+      ]),
+    ),
+  };
+}
+
+function declaredColumns(ctx: Ctx, arg: Val | undefined): { names: string[]; label: string } | null {
+  if (arg?.t === "relation" && arg.columns?.length) return { names: arg.columns, label: arg.identifier || "that relation" };
+  const ident = arg?.t === "relation" ? arg.identifier : "";
+  const schema = arg?.t === "relation" ? arg.schema : "";
+  if (ident) {
+    const modelColumns = ctx.columns.get(ident);
+    if (modelColumns?.length) return { names: modelColumns, label: ident };
+    const source =
+      ctx.sources.find((item) => (item.identifier || item.table) === ident && (!schema || item.schema === schema)) ??
+      ctx.sources.find((item) => item.table === ident || item.identifier === ident);
+    if (source?.columns?.length) return { names: source.columns.map((column) => column.name), label: `${source.source}.${source.table}` };
+  }
+  if ((!arg || arg.t === "sql" || arg.t === "relation") && ctx.current) {
+    const own = ctx.columns.get(ctx.current);
+    if (own?.length && (!ident || ident === ctx.current || ident === (ctx.config.alias || ctx.current))) {
+      return { names: own, label: ctx.current };
+    }
+  }
+  return null;
+}
+
+function argText(args: { pos: Val[]; named: Record<string, Val> }, key: string, index: number): string {
+  if (args.named[key]) return valText(args.named[key]);
+  const positional = args.pos[index];
+  if (positional && positional.t !== "relation") return valText(positional);
+  return "";
+}
+
+function relationFromArgs(ctx: Ctx, args: { pos: Val[]; named: Record<string, Val> }): Val {
+  const base = args.pos.find((item) => item.t === "relation");
+  const database = argText(args, "database", 0) || argText(args, "catalog", 0) || (base?.t === "relation" ? base.database : "") || ctx.settings.database;
+  const schema = argText(args, "schema", 1) || (base?.t === "relation" ? base.schema : "") || ctx.settings.schema;
+  const identifier = argText(args, "identifier", 2) || argText(args, "table", 2) || (base?.t === "relation" ? base.identifier : "");
+  const stamped = base?.t === "relation" ? base.columns : undefined;
+  return relationVal(ctx, database, schema, identifier, undefined, undefined, stamped);
+}
+
 function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
   const fn = name.toLowerCase();
   if (fn === "config") {
@@ -974,16 +1116,16 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const local = !pkg || pkg === ctx.projectName;
     if (!local) {
       ctx.packageRefs.push({ package: pkg, model });
-      ctx.warnings.push(`ref('${pkg}', '${model}') points at another dbt project, so that model is not loaded here.`);
+      warnOnce(ctx, `ref('${pkg}', '${model}') points at another dbt project, so that model is not loaded here.`);
       return { t: "sql", v: renderExternal(ctx.settings.dialect, pkg, model) };
     }
     ctx.refs.add(model);
     const known = ctx.models.get(model);
-    if (!known) ctx.warnings.push(`ref('${model}') is not in this project.`);
+    if (!known) warnOnce(ctx, `ref('${model}') is not in this project.`);
     const schema = known?.schema || ctx.settings.schema;
     const database = known?.database || ctx.settings.database;
     const ident = known?.alias || model;
-    return relationVal(ctx, database, schema, ident);
+    return relationVal(ctx, database, schema, ident, undefined, undefined, ctx.columns.get(model));
   }
   if (fn === "source") {
     const source = valText(args.pos[0] ?? { t: "str", v: "" });
@@ -991,18 +1133,18 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!source || !table) throw new ParseError("source() needs a source and a table");
     ctx.sourceRefs.push({ source, table });
     const found = ctx.sources.find((s) => s.source === source && s.table === table);
-    if (!found) ctx.warnings.push(`source('${source}', '${table}') is not declared.`);
+    if (!found) warnOnce(ctx, `source('${source}', '${table}') is not declared.`);
     const database = found?.database || ctx.settings.database;
     const schema = found?.schema || source;
     const ident = found?.identifier || found?.table || table;
-    return relationVal(ctx, database, schema, ident);
+    return relationVal(ctx, database, schema, ident, undefined, undefined, found?.columns?.map((column) => column.name));
   }
   if (fn === "var") {
     const key = valText(args.pos[0] ?? { t: "str", v: "" });
     if (!key) throw new ParseError("var() needs a name");
     if (key in ctx.vars) return { t: "str", v: ctx.vars[key] };
     if (args.pos[1]) return args.pos[1];
-    ctx.warnings.push(`var('${key}') is unset and has no default.`);
+    warnOnce(ctx, `var('${key}') is unset and has no default.`);
     return { t: "str", v: "" };
   }
   if (fn === "is_incremental") return { t: "bool", v: ctx.settings.incremental };
@@ -1026,8 +1168,27 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     return { t: "str", v: text };
   }
   if (fn === "adapter.get_columns_in_relation") {
-    warnOnce(ctx, "adapter.get_columns_in_relation() needs the warehouse, so no columns are listed.");
+    const arg = args.pos[0] ?? args.named.relation;
+    const declared = declaredColumns(ctx, arg);
+    if (declared) {
+      warnOnce(
+        ctx,
+        `adapter.get_columns_in_relation() has no warehouse. Using ${declared.names.length} columns declared on ${declared.label}.`,
+      );
+      return columnObjects(declared.names);
+    }
+    warnOnce(ctx, "adapter.get_columns_in_relation() has no warehouse, and no columns are declared, so the list is empty.");
     return { t: "list", v: [] };
+  }
+  if (fn === "api.relation.create" || fn === "adapter.relation.create") return relationFromArgs(ctx, args);
+  if (fn === "adapter.get_relation" || fn === "load_relation") {
+    const passed = args.pos[0];
+    if (passed?.t === "relation" && !args.named.identifier && !args.named.schema && !args.named.database) {
+      warnOnce(ctx, `${name}() is not checked against the warehouse. Using the relation as declared.`);
+      return passed;
+    }
+    warnOnce(ctx, `${name}() is not checked against the warehouse. Using the name as declared.`);
+    return relationFromArgs(ctx, args);
   }
   if (fn === "adapter.quote") {
     return { t: "sql", v: quoteIdent(ctx.settings.dialect, valText(args.pos[0] ?? { t: "str", v: "" })) };
@@ -1054,7 +1215,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!cols.length) throw new ParseError("surrogate_key list is empty");
     return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
   }
-  if (fn === "this") return relationVal(ctx, ctx.config.database || ctx.settings.database, ctx.config.schema || ctx.settings.schema, ctx.config.alias || ctx.current);
+  if (fn === "this") return thisRelation(ctx);
   const method = callMethod(name, args, ctx);
   if (method) return method;
   const macro = findMacro(name, ctx);
@@ -1069,7 +1230,7 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (n === "true" || n === "True") return { t: "bool", v: true };
     if (n === "false" || n === "False") return { t: "bool", v: false };
     if (n === "none" || n === "None" || n === "null" || n === "Null") return { t: "null" };
-    if (n === "this") return { t: "sql", v: currentRelation(ctx) };
+    if (n === "this") return thisRelation(ctx);
     if (n === "execute") return { t: "bool", v: true };
     if (n === "project_name") return { t: "str", v: ctx.projectName };
     if (n === "config") return configMap(ctx);
@@ -1119,13 +1280,17 @@ function evalExpr(expr: string, ctx: Ctx): Val {
 }
 
 function evalSafe(expr: string, ctx: Ctx): Val {
+  const prev = ctx.noteJinja;
+  ctx.noteJinja = `{{ ${expr.replace(/\s+/g, " ").trim()} }}`;
   try {
     return evalExpr(expr, ctx);
   } catch (err) {
     if (err instanceof MacroReturn) throw err;
     const msg = err instanceof Error ? err.message : "parse error";
-    ctx.warnings.push(`Could not compile {{ ${expr.trim()} }}: ${msg}.`);
+    note(ctx, msg);
     return { t: "sql", v: `/* unresolved: ${expr.trim().replace(/\*\//g, "")} */` };
+  } finally {
+    ctx.noteJinja = prev;
   }
 }
 
@@ -1176,7 +1341,7 @@ function renderUntil(st: St, toks: Tok[], ctx: Ctx, stop: Set<string>): string {
         st.i++;
         continue;
       }
-      ctx.warnings.push(`Unsupported tag {% ${w} %}.`);
+      note(ctx, `Strand does not run {% ${w} %}.`, `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
       st.i++;
       continue;
     }
@@ -1262,7 +1427,7 @@ function handleFor(st: St, toks: Tok[], ctx: Ctx) {
   st.i++;
   const m = /^for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+)$/i.exec(tok.text);
   if (!m) {
-    ctx.warnings.push("Could not read {% for %}.");
+    note(ctx, "Could not read this loop.", `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
     return;
   }
   const itemName = m[1];
@@ -1273,7 +1438,7 @@ function handleFor(st: St, toks: Tok[], ctx: Ctx) {
   const listItems =
     listVal.t === "list" ? listVal.v : listVal.t === "map" ? listVal.v.map((entry) => ({ t: "str" as const, v: entry.key })) : null;
   if (!listItems) {
-    ctx.warnings.push(`for ${itemName} expected a list.`);
+    note(ctx, `for ${itemName} expected a list.`, `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
     return;
   }
   const items = listItems.filter((item) => {
@@ -1323,7 +1488,7 @@ function handleSet(st: St, toks: Tok[], ctx: Ctx) {
     const name = rest.slice(0, eq).trim();
     const expr = rest.slice(eq + 1).trim();
     if (!/^[A-Za-z_]\w*$/.test(name)) {
-      ctx.warnings.push(`Could not assign {% set ${rest} %}.`);
+      note(ctx, "Could not assign this name.", `{% set ${rest.replace(/\s+/g, " ").trim()} %}`);
       return;
     }
     ctx.scope[name] = evalSafe(expr, ctx);
@@ -1415,6 +1580,12 @@ function makeCtx(current: string, project: Project, settings: CompileSettings, m
     macros: project.macros ?? [],
     docs: new Map((project.docs ?? []).map((doc) => [doc.name, doc.body])),
     macroDepth: 0,
+    noteJinja: "",
+    columns: new Map(
+      project.models.flatMap((model) =>
+        model.columns?.length ? [[model.name, model.columns.map((column) => column.name)] as [string, string[]]] : [],
+      ),
+    ),
   };
 }
 

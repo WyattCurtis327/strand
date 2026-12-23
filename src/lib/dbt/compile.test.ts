@@ -280,3 +280,37 @@ leftover
   assert.ok(!compiled.warnings.some((warning) => warning.includes("expected a list") || warning.includes("unknown name") || warning.includes("cannot read") || warning.includes("{% do %}")));
 });
 
+test("declared columns, package-style relations, and notes name the jinja", () => {
+  const project = sampleProject();
+  const orders = project.sources.find((source) => source.table === "orders");
+  assert.ok(orders);
+  orders.columns = [
+    { name: "order_id", description: "Primary key." },
+    { name: "business_key", description: "Natural key." },
+  ];
+  project.models.push({
+    name: "silver_event",
+    description: "",
+    sql: `{% set rel = api.Relation.create(database='landing_dev', schema='heloc', identifier='fg_event') %}
+{% set src = source('erp', 'orders') %}
+{% set cols = adapter.get_columns_in_relation(src) %}
+select {{ rel.render() }} as built, {{ load_relation(src).schema }} as src_schema, {{ source('erp', 'orders').database }} as src_db
+{% for col in cols %}
+, {{ col.name }}
+{% endfor %}
+{{ missing_name }}
+`,
+  });
+  const compiled = compileModel("silver_event", project, { ...DEFAULT_SETTINGS });
+  assert.match(compiled.sql, /`landing_dev`\.`heloc`\.`fg_event`/);
+  assert.match(compiled.sql, /bronze_erp/);
+  assert.match(compiled.sql, /northline/);
+  assert.match(compiled.sql, /order_id/);
+  assert.match(compiled.sql, /business_key/);
+  assert.ok(compiled.warnings.some((warning) => warning.includes("declared on orders")));
+  const missing = compiled.warnings.find((warning) => warning.includes("unknown name"));
+  assert.ok(missing);
+  assert.match(missing, /^\{\{ missing_name \}\} — /);
+});
+
+

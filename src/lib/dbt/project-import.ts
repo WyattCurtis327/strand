@@ -21,7 +21,32 @@ export type LoadedProject = {
 const MAX_SQL = 4000;
 const MAX_SQL_BYTES = 16_000_000;
 const MAX_BYTES = 250_000;
-const SKIP_DIRS = new Set(["target", "dbt_packages", "dbt_internal_packages", "node_modules", ".git", "logs", ".venv"]);
+const SKIP_DIRS = new Set(["target", "node_modules", ".git", "logs", ".venv"]);
+const PACKAGE_DIRS = new Set(["dbt_packages", "dbt_internal_packages"]);
+
+/** Installed-package models stay out. Only macros under dbt_packages/<pkg>/macros are kept. */
+export function packageMacroPath(path: string): boolean {
+  const parts = path.split("/").filter(Boolean);
+  const idx = parts.findIndex((part) => PACKAGE_DIRS.has(part));
+  if (idx < 0) return false;
+  return parts[idx + 2] === "macros" && /\.sql$/i.test(path);
+}
+
+function allowPackageDir(path: string): boolean {
+  const parts = path.split("/").filter(Boolean);
+  const idx = parts.findIndex((part) => PACKAGE_DIRS.has(part));
+  if (idx < 0) return true;
+  const rest = parts.slice(idx + 1);
+  if (rest.length <= 1) return true;
+  return rest[1] === "macros";
+}
+
+function keepLoadedFile(path: string): boolean {
+  const parts = path.split("/");
+  if (parts.includes("target")) return false;
+  if (parts.some((part) => PACKAGE_DIRS.has(part))) return packageMacroPath(path);
+  return true;
+}
 
 export function parseProjectLocator(input: string, branch = ""): GithubLocator | { error: string } {
   const raw = input.trim();
@@ -290,7 +315,7 @@ export function projectFromFiles(
 ): LoadedProject {
   const files = rawFiles
     .map((file) => ({ path: normalizePath(file.path), text: file.text }))
-    .filter((file) => file.path && !file.path.split("/").includes("target") && !file.path.split("/").includes("dbt_packages"));
+    .filter((file) => file.path && keepLoadedFile(file.path));
   const issues: string[] = [];
   const { root, projectText } = chooseRoot(files, hintedDir);
   const spec = projectText
@@ -312,9 +337,6 @@ export function projectFromFiles(
 
   const packageFile = files.find((file) => underRoot(file.path, root) && /(^|\/)packages\.ya?ml$/i.test(file.path));
   const packageNames = packageFile ? parsePackages(packageFile.text) : [];
-  if (packageNames.length) {
-    issues.push(`Depends on ${packageNames.join(", ")}. Package models are not loaded; refs to them still show in lineage.`);
-  }
 
   const relevant = files.filter((file) => underRoot(file.path, root));
   const docPaths = [...spec.modelPaths, ...spec.snapshotPaths];
@@ -337,13 +359,31 @@ export function projectFromFiles(
     .sort((a, b) => a.path.localeCompare(b.path));
   const picked = pickSqlFiles(sql, options?.modelLimit ?? MAX_SQL, options?.byteBudget ?? MAX_SQL_BYTES);
   const docBodies = new Map<string, string>();
-  const macros: MacroDef[] = [];
+  const projectMacros: MacroDef[] = [];
+  const packageMacros: MacroDef[] = [];
   const envKeys = new Set<string>();
   for (const file of relevant) {
-    readDocBlocks(file.text, docBodies);
-    envKeysIn(file.text, envKeys);
+    const fromPackage = packageMacroPath(file.path);
+    if (!fromPackage) {
+      readDocBlocks(file.text, docBodies);
+      envKeysIn(file.text, envKeys);
+    }
     const rel = relative(file.path, root);
-    if (/\.sql$/i.test(rel) && inPaths(rel, spec.macroPaths)) macros.push(...parseMacros(file.text));
+    if (!/\.sql$/i.test(rel)) continue;
+    if (fromPackage) {
+      const parts = file.path.split("/");
+      const idx = parts.findIndex((part) => PACKAGE_DIRS.has(part));
+      const pkg = idx >= 0 ? parts[idx + 1] : "";
+      packageMacros.push(...parseMacros(file.text).map((macro) => ({ ...macro, ...(pkg ? { package: pkg } : {}) })));
+    } else if (inPaths(rel, spec.macroPaths)) {
+      projectMacros.push(...parseMacros(file.text));
+    }
+  }
+  const macros = [...projectMacros, ...packageMacros];
+  if (packageMacros.length) {
+    issues.push(`Loaded ${packageMacros.length} macros from installed packages. Package models stay out of this project.`);
+  } else if (packageNames.length) {
+    issues.push(`Depends on ${packageNames.join(", ")}. Those packages are not installed here, so their macros stay as calls.`);
   }
   for (const source of sources) {
     source.description = fillDoc(source.description, docBodies);
@@ -651,7 +691,8 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     if (item.type !== "blob" || !item.path) return false;
     if ((item.size ?? 0) > MAX_BYTES) return false;
     const path = item.path;
-    if (path.split("/").includes("dbt_packages") || path.split("/").includes("target")) return false;
+    if (path.split("/").includes("target")) return false;
+    if (path.split("/").some((part) => PACKAGE_DIRS.has(part)) && !packageMacroPath(path)) return false;
     return /(^|\/)dbt_project\.ya?ml$/i.test(path) || /(^|\/)packages\.ya?ml$/i.test(path) || /\.(sql|ya?ml|md)$/i.test(path);
   });
   const rootGuess = chooseRoot(
@@ -674,7 +715,7 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     .filter((path) => path && underRoot(path, root) && path !== projectPath)
     .filter((path) => {
       const rel = relative(path, root);
-      if (/packages\.ya?ml$/i.test(rel) || /\.md$/i.test(rel)) return true;
+      if (/packages\.ya?ml$/i.test(rel) || /\.md$/i.test(rel) || packageMacroPath(path)) return true;
       return /\.(sql|ya?ml)$/i.test(rel) && inPaths(rel, keep);
     });
   const files: TextFile[] = [...seed];
@@ -709,18 +750,21 @@ export type DirectoryEntry = {
   entries?: () => AsyncIterable<[string, DirectoryEntry]>;
 };
 
-/** Depth-first scan. Skips build and package directories. */
+/** Depth-first scan. Skips build output. Inside installed packages, only macros are read. */
 export async function readDirectory(entry: DirectoryEntry, prefix: string, out: TextFile[] = []): Promise<TextFile[]> {
   const entries = entry.entries?.();
   if (!entries) return out;
   for await (const [name, child] of entries) {
     if (child.kind === "directory") {
       if (SKIP_DIRS.has(name)) continue;
-      await readDirectory(child, prefix ? `${prefix}/${name}` : name, out);
+      const next = prefix ? `${prefix}/${name}` : name;
+      if (!allowPackageDir(next)) continue;
+      await readDirectory(child, next, out);
       continue;
     }
     const path = prefix ? `${prefix}/${name}` : name;
     if (!/\.(sql|ya?ml|md)$/i.test(path)) continue;
+    if (!keepLoadedFile(path)) continue;
     const file = await child.getFile?.();
     if (!file || file.size > MAX_BYTES) continue;
     out.push({ path, text: await file.text() });
