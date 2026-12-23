@@ -385,6 +385,91 @@ select
   assert.ok(!compiled.warnings.some((warning) => warning.includes("leftover") || warning.includes("incremental_col")));
 });
 
+test("silver cdc compiles the incremental column and business keys", () => {
+  const project = sampleProject();
+  const orders = project.sources.find((source) => source.table === "orders");
+  assert.ok(orders);
+  orders.columns = [
+    { name: "order_id", description: "" },
+    { name: "meta_source_ingest_datetime", description: "" },
+  ];
+  orders.meta = {
+    business_keys: ["order_id"],
+    order_by: ["meta_source_ingest_datetime"],
+    system_code: "ERP",
+  };
+  project.macros = [
+    {
+      name: "silver_cdc_from_source",
+      params: [{ name: "source_name" }, { name: "table_name" }],
+      body: `{%- set src_relation = source(source_name, table_name) -%}
+{%- set node = graph.sources.get('source.' ~ project_name ~ '.' ~ source_name ~ '.' ~ table_name) -%}
+{%- set meta = node.meta if node else {} -%}
+{%- set business_keys = meta.get('business_keys') -%}
+{%- set order_by = meta.get('order_by') -%}
+{%- set system_code = meta.get('system_code', '') -%}
+{%- if not business_keys -%}
+{{ exceptions.raise_compiler_error("silver_cdc_from_source: \`business_keys\` must be set in meta for " ~ source_name ~ "." ~ table_name) }}
+{%- endif -%}
+{%- if not order_by -%}
+{{ exceptions.raise_compiler_error("silver_cdc_from_source: \`order_by\` must be set in meta for " ~ source_name ~ "." ~ table_name) }}
+{%- endif -%}
+{%- set columns = adapter.get_columns_in_relation(src_relation) -%}
+{%- set incremental_col = columns | selectattr('name', 'equalto', 'meta_source_ingest_datetime') | map(attribute='name') | list -%}
+with src as (
+    select *
+    from {{ src_relation }}
+    where {{ incremental_col[0] if incremental_col | length > 0 else none }} >= (
+        select coalesce(max(meta_source_ingest_datetime) - interval '10' minute, '1900-01-01')
+        from {{ this }}
+    )
+),
+src_mapped as (
+    select
+        '{{ system_code }}' as meta_source_system_code,
+        cast(null as string) as meta_source_change_operation,
+        cast(null as string) as meta_source_change_sequence,
+        false as meta_is_deleted,
+        case when {{ is_incremental() }} then {{ incremental_col[0] if incremental_col | length > 0 else none }} else current_timestamp() end as meta_row_ingest_timestamp_utc,
+        current_timestamp() as meta_row_update_timestamp_utc,
+        '{{ src_relation.database }}.{{ src_relation.schema }}.{{ src_relation.identifier }}' as meta_source_table
+    from src
+),
+src_versions as (
+    select *, sha2(concat_ws('||',
+        {%- for key in business_keys -%}
+            {{ key }}{% if not loop.last %}, {% endif %}
+        {%- endfor -%}
+    ), 256) as meta_scd_key
+    from src_mapped
+)
+select * from src_versions
+`,
+    },
+  ];
+  project.models.push({
+    name: "slv_orders",
+    description: "",
+    sql: "{{ silver_cdc_from_source('erp', 'orders') }}",
+  });
+  const compiled = compileModel("slv_orders", project, { ...DEFAULT_SETTINGS, incremental: true });
+  assert.match(compiled.sql, /where meta_source_ingest_datetime >=/);
+  assert.match(compiled.sql, /case when true then meta_source_ingest_datetime/);
+  assert.match(compiled.sql, /'ERP' as meta_source_system_code/);
+  assert.match(compiled.sql, /'northline\.bronze_erp\.orders' as meta_source_table/);
+  assert.match(compiled.sql, /sha2\(concat_ws\('\|{2}',\s*order_id\s*\), 256\)/);
+  assert.ok(!compiled.warnings.some((warning) => /leftover|incremental_col|business_keys|order_by|expected a list/.test(warning)));
+
+  orders.meta = {};
+  const missing = compileModel("slv_orders", project, { ...DEFAULT_SETTINGS, incremental: false });
+  assert.match(missing.sql, /where meta_source_ingest_datetime >=/);
+  assert.match(missing.sql, /case when false then meta_source_ingest_datetime/);
+  assert.ok(missing.warnings.some((warning) => warning.includes("business_keys") && warning.includes("erp.orders")));
+  assert.ok(missing.warnings.some((warning) => warning.includes("order_by") && warning.includes("erp.orders")));
+  assert.ok(!missing.warnings.some((warning) => warning.includes("leftover") || warning.includes("incremental_col")));
+});
+
+
 
 
 

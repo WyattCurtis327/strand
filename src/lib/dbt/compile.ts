@@ -915,6 +915,39 @@ function compare(left: Val, right: Val, op: "==" | "!=" | ">" | "<" | ">=" | "<=
   return ls <= rs;
 }
 
+function passesTest(item: Val, test: string, expected: Val | undefined): boolean {
+  const name = test.toLowerCase();
+  if (!name) return truthy(item);
+  if (name === "equalto" || name === "eq" || name === "==") return expected ? compare(item, expected, "==") : false;
+  if (name === "ne" || name === "!=") return expected ? compare(item, expected, "!=") : true;
+  if (name === "in") return expected ? includes(item, expected) : false;
+  if (name === "none" || name === "undefined") return item.t === "null";
+  if (name === "defined") return item.t !== "null";
+  return truthy(item);
+}
+
+function attrValue(item: Val, name: string): Val {
+  if (item.t !== "map") return { t: "null" };
+  return item.v.find((entry) => entry.key === name)?.value ?? { t: "null" };
+}
+
+function filterList(name: string, v: Val, args: { pos: Val[]; named: Record<string, Val> }): Val {
+  const items = v.t === "list" ? v.v : [];
+  const byAttr = name.endsWith("attr");
+  const reject = name.startsWith("reject");
+  const attr = byAttr ? valText(args.pos[0] ?? { t: "str", v: "" }) : "";
+  const test = valText(args.pos[byAttr ? 1 : 0] ?? { t: "str", v: "" });
+  const expected = args.pos[byAttr ? 2 : 1];
+  return {
+    t: "list",
+    v: items.filter((item) => {
+      const subject = byAttr ? attrValue(item, attr) : item;
+      const ok = passesTest(subject, test, expected);
+      return reject ? !ok : ok;
+    }),
+  };
+}
+
 function applyFilter(
   name: string,
   v: Val,
@@ -937,6 +970,21 @@ function applyFilter(
     if (v.t === "map") return { t: "list", v: v.v.map((entry) => entry.value) };
     return { t: "list", v: [v] };
   }
+  if (name === "first") {
+    if (v.t === "list") return v.v[0] ?? { t: "null" };
+    return { t: "null" };
+  }
+  if (name === "last") {
+    if (v.t === "list") return v.v[v.v.length - 1] ?? { t: "null" };
+    return { t: "null" };
+  }
+  if (name === "join") {
+    const sep = args.pos[0] ? stringify(args.pos[0]) : "";
+    const items = v.t === "list" ? v.v : [];
+    return { t: "str", v: items.map((item) => stringify(item)).join(sep) };
+  }
+  if (name === "attr") return attrValue(v, valText(args.pos[0] ?? { t: "str", v: "" }));
+  if (name === "select" || name === "reject" || name === "selectattr" || name === "rejectattr") return filterList(name, v, args);
   if (name === "map") {
     const items = v.t === "list" ? v.v : [];
     const attr = args.named.attribute ? valText(args.named.attribute) : "";
