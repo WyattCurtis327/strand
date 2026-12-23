@@ -313,4 +313,29 @@ select {{ rel.render() }} as built, {{ load_relation(src).schema }} as src_schem
   assert.match(missing, /^\{\{ missing_name \}\} — /);
 });
 
+test("for loops unpack tuples from a list", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "associate_map",
+    description: "",
+    sql: `{% for system, schema, model, record_id in [
+  ('WORKDAY', 'associate', 'slv_workday_associate', 'employeeid'),
+  ('GENESYS', 'contact_center', 'slv_genesys_userdetail', 'userid',)
+] %}
+select '{{ system }}' as system_namespace, '{{ schema }}' as schema, {{ ref(model) }}.{{ record_id }}{% if not loop.last %}
+union all{% endif %}
+{% endfor %}
+`,
+  });
+  const compiled = compileModel("associate_map", project, { ...DEFAULT_SETTINGS });
+  assert.match(compiled.sql, /'WORKDAY'/);
+  assert.match(compiled.sql, /'GENESYS'/);
+  assert.match(compiled.sql, /slv_workday_associate/);
+  assert.match(compiled.sql, /employeeid/);
+  assert.match(compiled.sql, /userid/);
+  assert.match(compiled.sql, /union all/);
+  assert.equal(compiled.sql.match(/union all/g)?.length, 1);
+  assert.ok(!compiled.warnings.some((warning) => warning.includes("expected )") || warning.includes("unknown name") || warning.includes("outside for") || warning.includes("Could not read")));
+});
+
 

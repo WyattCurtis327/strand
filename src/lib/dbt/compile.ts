@@ -580,11 +580,29 @@ class Parser {
     const c = this.peek();
     if (c === "(") {
       this.i++;
-      const v = this.parseCond();
       this.skip();
+      if (this.peek() === ")") {
+        this.i++;
+        return this.parseTrailer({ t: "list", v: [] });
+      }
+      const first = this.parseCond();
+      this.skip();
+      if (this.peek() === ",") {
+        const items = [first];
+        while (this.peek() === ",") {
+          this.i++;
+          this.skip();
+          if (this.peek() === ")") break;
+          items.push(this.parseCond());
+          this.skip();
+        }
+        if (this.peek() !== ")") throw new ParseError("expected )");
+        this.i++;
+        return this.parseTrailer({ t: "list", v: items });
+      }
       if (this.peek() !== ")") throw new ParseError("expected )");
       this.i++;
-      return this.parseTrailer(v);
+      return this.parseTrailer(first);
     }
     if (c === "[") return this.parseTrailer(this.parseList());
     if (c === "{") return this.parseTrailer(this.parseDict());
@@ -1422,34 +1440,47 @@ function splitForIf(expr: string): { list: string; filter: string | null } {
   return { list: expr.trim(), filter: null };
 }
 
+function unpackLoop(names: string[], item: Val): Scope {
+  if (names.length === 1) return { [names[0]]: item };
+  const values = item.t === "list" ? item.v : [item];
+  const scope: Scope = {};
+  names.forEach((name, index) => {
+    scope[name] = values[index] ?? { t: "null" };
+  });
+  return scope;
+}
+
 function handleFor(st: St, toks: Tok[], ctx: Ctx) {
   const tok = toks[st.i];
   st.i++;
-  const m = /^for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+)$/i.exec(tok.text);
-  if (!m) {
-    note(ctx, "Could not read this loop.", `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
+  const header = tok.text.replace(/\s+/g, " ").trim();
+  const parsed = /^for\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+in\s+([\s\S]+)$/i.exec(tok.text.trim());
+  if (!parsed) {
+    note(ctx, "Could not read this loop.", `{% ${header} %}`);
+    captureUntil(st, toks, new Set(["endfor"]));
+    if (st.i < toks.length && firstWord(toks[st.i].text) === "endfor") st.i++;
     return;
   }
-  const itemName = m[1];
-  const { list, filter } = splitForIf(m[2]);
+  const names = parsed[1].split(",").map((name) => name.trim());
+  const { list, filter } = splitForIf(parsed[2]);
   const listVal = evalSafe(list, ctx);
   const body = captureUntil(st, toks, new Set(["endfor"]));
   if (st.i < toks.length && firstWord(toks[st.i].text) === "endfor") st.i++;
   const listItems =
     listVal.t === "list" ? listVal.v : listVal.t === "map" ? listVal.v.map((entry) => ({ t: "str" as const, v: entry.key })) : null;
   if (!listItems) {
-    note(ctx, `for ${itemName} expected a list.`, `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
+    note(ctx, `for ${names.join(", ")} expected a list.`, `{% ${header} %}`);
     return;
   }
   const items = listItems.filter((item) => {
     if (!filter) return true;
-    const child: Ctx = { ...ctx, scope: { ...ctx.scope, [itemName]: item }, loop: null };
+    const child: Ctx = { ...ctx, scope: { ...ctx.scope, ...unpackLoop(names, item) }, loop: null };
     return truthy(evalSafe(filter, child));
   });
   items.forEach((item, idx) => {
     const child: Ctx = {
       ...ctx,
-      scope: { ...ctx.scope, [itemName]: item },
+      scope: { ...ctx.scope, ...unpackLoop(names, item) },
       loop: { first: idx === 0, last: idx === items.length - 1, index: idx + 1, index0: idx },
     };
     renderUntil({ buf: st.buf, i: 0 }, body, child, new Set());
