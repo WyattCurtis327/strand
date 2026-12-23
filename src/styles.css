@@ -15,6 +15,10 @@
   --color-accent: #d5dbe2;
   --color-accent-fg: #14181c;
   --color-line: #8b97a3;
+  --color-pass: #8fbfa8;
+  --color-rename: #e2c27a;
+  --color-calc: #e09a78;
+  --color-star: #8eafd4;
 
   --radius-sm: 8px;
   --radius-md: 12px;

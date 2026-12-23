@@ -12,6 +12,14 @@ const VIA: Record<ColumnVia, string> = {
   here: "defined here",
 };
 
+const VIA_STROKE: Record<ColumnVia, string> = {
+  direct: "var(--color-pass)",
+  rename: "var(--color-rename)",
+  expression: "var(--color-calc)",
+  star: "var(--color-star)",
+  here: "var(--color-subtle)",
+};
+
 function viaLabel(step: ColumnStep): string {
   if (step.kind === "source") return "source column";
   if (step.via === "here" && !step.expression) return "defined in this model";
@@ -132,6 +140,19 @@ export function LineageView() {
 
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
   const shownPath = trace?.paths[Math.min(pathIndex, Math.max(0, (trace?.paths.length ?? 1) - 1))] ?? [];
+  const hopById = useMemo(() => {
+    const map = new Map<string, ColumnStep>();
+    for (const step of shownPath) if (step.id) map.set(step.id, step);
+    for (const step of trace?.downstream ?? []) if (step.id && !map.has(step.id)) map.set(step.id, step);
+    return map;
+  }, [shownPath, trace]);
+  const edgeVia = (from: string, to: string): ColumnVia | null => {
+    for (let index = 1; index < shownPath.length; index += 1) {
+      if (shownPath[index - 1]?.id === from && shownPath[index]?.id === to) return shownPath[index]?.via ?? null;
+    }
+    if (from === focus) return trace?.downstream.find((step) => step.id === to)?.via ?? null;
+    return null;
+  };
   const columnOn = (id: string) => {
     const names: string[] = [];
     for (const step of shownPath) if (step.id === id && !names.includes(step.column)) names.push(step.column);
@@ -211,6 +232,16 @@ export function LineageView() {
           Zoom out
         </Button>
         <p className="text-sm text-muted">Drag to pan.</p>
+        {column ? (
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-subtle">
+            {(["direct", "rename", "expression", "star"] as ColumnVia[]).map((via) => (
+              <span key={via} className="inline-flex items-center gap-1.5">
+                <span aria-hidden className="h-0.5 w-4 rounded-full" style={{ background: VIA_STROKE[via] }} />
+                {VIA[via]}
+              </span>
+            ))}
+          </p>
+        ) : null}
       </div>
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <div
@@ -257,7 +288,8 @@ export function LineageView() {
                 const to = byId.get(edge.to);
                 if (!from || !to) return null;
                 const active = keep.has(edge.from) && keep.has(edge.to);
-                const onColumn = !column || (columnNodes.has(edge.from) && columnNodes.has(edge.to));
+                const onColumn = Boolean(column && columnNodes.has(edge.from) && columnNodes.has(edge.to));
+                const via = column ? edgeVia(edge.from, edge.to) : null;
                 const x1 = from.x + 188;
                 const y1 = from.y + 28;
                 const x2 = to.x;
@@ -268,9 +300,9 @@ export function LineageView() {
                     key={`${edge.from}->${edge.to}`}
                     d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
                     fill="none"
-                    stroke="currentColor"
-                    strokeWidth={column && onColumn ? 2 : active ? 1.6 : 1}
-                    className={column && onColumn ? "text-accent" : active ? "text-line" : "text-border"}
+                    stroke={via ? VIA_STROKE[via] : "currentColor"}
+                    strokeWidth={via ? 2.25 : onColumn ? 1.6 : active ? 1.4 : 1}
+                    className={via ? undefined : onColumn || active ? "text-line" : "text-border"}
                   />
                 );
               })}
@@ -283,6 +315,8 @@ export function LineageView() {
             {graph.nodes.map((node) => {
               const active = node.id === focus;
               const dim = column ? !columnNodes.has(node.id) : scope === "project" && focus ? !keep.has(node.id) : false;
+              const hop = column ? hopById.get(node.id) : undefined;
+              const names = column ? columnOn(node.id) : [];
               return (
                 <button
                   key={node.id}
@@ -296,12 +330,18 @@ export function LineageView() {
                     active ? "border-accent bg-surface-2" : "border-border bg-surface",
                     dim && "opacity-35",
                   )}
-                  style={{ left: node.x, top: node.y, width: 188, height: 56 }}
+                  style={{
+                    left: node.x,
+                    top: node.y,
+                    width: 188,
+                    height: 56,
+                    boxShadow: hop ? `inset 3px 0 0 ${VIA_STROKE[hop.via]}` : undefined,
+                  }}
                 >
                   <span className="truncate font-mono text-sm text-fg">{node.title}</span>
                   <span className="truncate text-sm text-subtle">
-                    {column && columnOn(node.id).length
-                      ? columnOn(node.id).join(", ")
+                    {names.length
+                      ? `${names.join(", ")}${hop ? ` · ${viaLabel(hop)}` : ""}`
                       : node.kind === "source"
                         ? `${node.sub} source`
                         : node.kind === "package"
@@ -400,7 +440,8 @@ function ColumnTrail({
             {linked && index < steps.length - 1 ? <span aria-hidden className="absolute top-3 bottom-0 left-[5px] w-px bg-border" /> : null}
             <span
               aria-hidden
-              className={cx("absolute top-1.5 left-0 size-2.5 rounded-full border", step.id === focus ? "border-accent bg-accent" : "border-line bg-bg")}
+              className="absolute top-1.5 left-0 size-2.5 rounded-full border border-transparent"
+              style={{ background: VIA_STROKE[step.via] }}
             />
             {step.kind === "model" ? (
               <button type="button" onClick={() => onOpen(step)} className="block max-w-full text-left">
@@ -413,7 +454,7 @@ function ColumnTrail({
                 <span className="block truncate text-sm text-subtle">{step.label}</span>
               </p>
             )}
-            <p className="text-sm text-muted">{viaLabel(step)}</p>
+            <p className="text-sm" style={{ color: VIA_STROKE[step.kind === "source" ? "direct" : step.via] }}>{viaLabel(step)}</p>
             {showExpr ? <pre className="mt-1 max-h-24 overflow-auto font-mono text-sm leading-relaxed whitespace-pre-wrap text-subtle">{step.expression}</pre> : null}
           </li>
         );
