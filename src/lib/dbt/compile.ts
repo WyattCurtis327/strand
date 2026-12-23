@@ -19,6 +19,8 @@ export type SourceDef = {
   columns?: { name: string; description: string }[];
   loadedAt?: string;
   freshness?: string;
+  /** dbt meta from the source or table YAML. */
+  meta?: Record<string, unknown>;
   databaseTemplate?: string;
   schemaTemplate?: string;
 };
@@ -35,6 +37,8 @@ export type ModelDef = {
   schema?: string;
   databaseTemplate?: string;
   schemaTemplate?: string;
+  /** dbt meta from the model YAML. */
+  meta?: Record<string, unknown>;
   /** Listed so search can find it, but the SQL was not loaded. */
   unloaded?: boolean;
 };
@@ -136,6 +140,7 @@ type Ctx = {
   noteJinja: string;
   /** Column names declared in YAML, by model name. */
   columns: Map<string, string[]>;
+  modelMeta: Val;
 };
 
 const EMPTY_CONFIG = (): ModelConfig => ({
@@ -370,6 +375,39 @@ function mapVal(entries: [string, Val][]): Val {
   return { t: "map", v: entries.map(([key, value]) => ({ key, value })) };
 }
 
+function yamlToVal(value: unknown): Val {
+  if (value == null) return { t: "null" };
+  if (typeof value === "boolean") return { t: "bool", v: value };
+  if (typeof value === "number" && Number.isFinite(value)) return { t: "num", v: value };
+  if (typeof value === "string") return { t: "str", v: value };
+  if (Array.isArray(value)) return { t: "list", v: value.map((item) => yamlToVal(item)) };
+  if (typeof value === "object") {
+    return mapVal(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, yamlToVal(item)]));
+  }
+  return { t: "str", v: String(value) };
+}
+
+function indexAt(value: Val, index: Val): Val {
+  if (value.t === "list") {
+    const at = index.t === "num" ? index.v : Number(valText(index));
+    if (!Number.isInteger(at)) return { t: "null" };
+    const i = at < 0 ? value.v.length + at : at;
+    return value.v[i] ?? { t: "null" };
+  }
+  if (value.t === "map") {
+    const key = index.t === "str" ? index.v : valText(index);
+    return value.v.find((entry) => entry.key === key)?.value ?? { t: "null" };
+  }
+  if (value.t === "str" || value.t === "sql") {
+    const at = index.t === "num" ? index.v : Number(valText(index));
+    if (!Number.isInteger(at)) return { t: "null" };
+    const i = at < 0 ? value.v.length + at : at;
+    const ch = value.v[i];
+    return ch == null ? { t: "null" } : { t: "str", v: ch };
+  }
+  return { t: "null" };
+}
+
 function relationVal(
   ctx: Ctx,
   database: string,
@@ -412,6 +450,7 @@ function configMap(ctx: Ctx): Val {
     ["alias", config.alias ? { t: "str", v: config.alias } : { t: "null" }],
     ["incremental_strategy", config.incrementalStrategy ? { t: "str", v: config.incrementalStrategy } : { t: "null" }],
     ["tags", { t: "list", v: config.tags.map((tag) => ({ t: "str", v: tag })) }],
+    ["meta", ctx.modelMeta],
   ];
   for (const extra of config.extras) entries.push([extra.key, { t: "str", v: extra.value }]);
   return mapVal(entries);
@@ -420,6 +459,7 @@ function configMap(ctx: Ctx): Val {
 function graphMap(ctx: Ctx): Val {
   const entries: [string, Val][] = [];
   for (const source of ctx.sources) {
+    const meta = yamlToVal(source.meta ?? {});
     const node = mapVal([
       ["name", { t: "str", v: source.table }],
       ["source_name", { t: "str", v: source.source }],
@@ -427,8 +467,8 @@ function graphMap(ctx: Ctx): Val {
       ["schema", { t: "str", v: source.schema }],
       ["database", { t: "str", v: source.database }],
       ["description", { t: "str", v: source.description }],
-      ["meta", mapVal([])],
-      ["config", mapVal([["enabled", { t: "bool", v: true }]])],
+      ["meta", meta],
+      ["config", mapVal([["enabled", { t: "bool", v: true }], ["meta", meta]])],
     ]);
     entries.push([`source.${ctx.projectName}.${source.source}.${source.table}`, node]);
     entries.push([`source:${ctx.projectName}:${source.source}:${source.table}`, node]);
@@ -637,6 +677,15 @@ class Parser {
   parseTrailer(v: Val): Val {
     while (true) {
       this.skip();
+      if (this.peek() === "[") {
+        this.i++;
+        const index = this.parseCond();
+        this.skip();
+        if (this.peek() !== "]") throw new ParseError("expected ]");
+        this.i++;
+        v = indexAt(v, index);
+        continue;
+      }
       if (this.peek() !== ".") break;
       const next = this.s[this.i + 1] ?? "";
       if (!/[A-Za-z_]/.test(next)) break;
@@ -1162,7 +1211,8 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const database = found?.database || ctx.settings.database;
     const schema = found?.schema || source;
     const ident = found?.identifier || found?.table || table;
-    return relationVal(ctx, database, schema, ident, undefined, undefined, found?.columns?.map((column) => column.name));
+    const meta = found?.meta ? yamlToVal(found.meta) : undefined;
+    return relationVal(ctx, database, schema, ident, undefined, meta, found?.columns?.map((column) => column.name));
   }
   if (fn === "var") {
     const key = valText(args.pos[0] ?? { t: "str", v: "" });
@@ -1624,6 +1674,7 @@ function makeCtx(current: string, project: Project, settings: CompileSettings, m
         model.columns?.length ? [[model.name, model.columns.map((column) => column.name)] as [string, string[]]] : [],
       ),
     ),
+    modelMeta: mapVal([]),
   };
 }
 
@@ -1639,6 +1690,7 @@ export function compileModel(modelName: string, project: Project, settings: Comp
   }
   const ctx = makeCtx(modelName, project, settings, models);
   ctx.config = models.get(modelName) ?? EMPTY_CONFIG();
+  if (model?.meta) ctx.modelMeta = yamlToVal(model.meta);
   const toks = lex(sql);
   const buf = { out: "" };
   try {

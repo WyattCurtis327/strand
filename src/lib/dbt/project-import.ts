@@ -173,6 +173,7 @@ type YamlModel = {
   columns: { name: string; description: string }[];
   schema?: string;
   database?: string;
+  meta?: Record<string, unknown>;
 };
 
 function columnDocs(value: unknown): { name: string; description: string }[] {
@@ -182,6 +183,14 @@ function columnDocs(value: unknown): { name: string; description: string }[] {
     if (!row || typeof row.name !== "string") return [];
     return [{ name: row.name, description: typeof row.description === "string" ? row.description.trim() : "" }];
   });
+}
+
+function readMeta(block: Record<string, unknown> | null): Record<string, unknown> | undefined {
+  if (!block) return undefined;
+  const top = asRecord(block.meta) ?? {};
+  const nested = asRecord(asRecord(block.config)?.meta) ?? {};
+  const merged = { ...top, ...nested };
+  return Object.keys(merged).length ? merged : undefined;
 }
 
 function freshnessText(block: Record<string, unknown> | null): string | undefined {
@@ -226,6 +235,7 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
           const loadedAt =
             typeof row.loaded_at_field === "string" && row.loaded_at_field.trim() ? row.loaded_at_field.trim() : sourceLoaded;
           const freshness = freshnessText(row) || sourceFreshness;
+          const meta = { ...(readMeta(block) ?? {}), ...(readMeta(row) ?? {}) };
           sources.push({
             source: block.name,
             table: row.name,
@@ -236,6 +246,7 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
             ...(columns.length ? { columns } : {}),
             ...(loadedAt ? { loadedAt } : {}),
             ...(freshness ? { freshness } : {}),
+            ...(Object.keys(meta).length ? { meta } : {}),
           });
         }
       }
@@ -248,11 +259,13 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
         const config = asRecord(block.config);
         const schema = plusString(config, "schema") ?? undefined;
         const database = plusString(config, "database") ?? plusString(config, "catalog") ?? undefined;
+        const meta = readMeta(block);
         models.set(block.name, {
           description: typeof block.description === "string" ? block.description.trim() : "",
           columns,
           ...(schema ? { schema } : {}),
           ...(database ? { database } : {}),
+          ...(meta ? { meta } : {}),
         });
       }
     }
@@ -449,6 +462,7 @@ export function projectFromFiles(
       ...(schema.template ? { schemaTemplate: schema.template } : {}),
       ...(catalog.text ? { database: catalog.text } : {}),
       ...(catalog.template ? { databaseTemplate: catalog.template } : {}),
+      ...(doc?.meta ? { meta: doc.meta } : {}),
     });
   }
 

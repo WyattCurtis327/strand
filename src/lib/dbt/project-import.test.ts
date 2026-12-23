@@ -216,6 +216,44 @@ test("pickSqlFiles takes a model from every directory before filling one", () =>
   );
 });
 
+test("source and model meta are kept from YAML", () => {
+  const loaded = projectFromFiles(
+    [
+      { path: "dbt_project.yml", text: "name: northline\n" },
+      {
+        path: "models/sources.yml",
+        text: `sources:
+  - name: heloc_cdc
+    meta:
+      owner: source
+    tables:
+      - name: dialerleads
+        config:
+          meta:
+            business_keys: [lead_id]
+            order_by: [ingest_datetime]
+`,
+      },
+      {
+        path: "models/schema.yml",
+        text: `models:
+  - name: slv_dialerleads
+    meta:
+      business_keys: [lead_id]
+`,
+      },
+      { path: "models/slv_dialerleads.sql", text: "select 1\n" },
+    ],
+    { kind: "folder", label: "demo" },
+  );
+  assert.deepEqual(loaded.project.sources[0]?.meta, {
+    owner: "source",
+    business_keys: ["lead_id"],
+    order_by: ["ingest_datetime"],
+  });
+  assert.deepEqual(loaded.project.models[0]?.meta, { business_keys: ["lead_id"] });
+});
+
 test("readDirectory walks nested folders and skips package builds", async () => {
   const file = (name: string, text: string): DirectoryEntry => ({
     kind: "file",

@@ -357,5 +357,34 @@ select '{{ system }}' as system_namespace, '{{ schema }}' as schema, {{ ref(mode
   assert.ok(compiled.warnings.some((warning) => warning.includes("loop used outside for")));
 });
 
+test("list indexes and source meta resolve", () => {
+  const project = sampleProject();
+  const orders = project.sources.find((source) => source.table === "orders");
+  assert.ok(orders);
+  orders.meta = { business_keys: ["order_id"], order_by: ["updated_at"] };
+  project.models.push({
+    name: "cdc_orders",
+    description: "",
+    meta: { business_keys: ["order_id"] },
+    sql: `{% set incremental_col = ['meta_source_ingest_datetime'] %}
+{% set empty = [] %}
+{% set node = graph.sources.get('source:' ~ project_name ~ ':' ~ 'erp' ~ ':' ~ 'orders') %}
+{% set keys = node.meta.get('business_keys') %}
+select
+  {{ incremental_col[0] if incremental_col | length > 0 else none }} as watermark,
+  '{{ empty[0] if empty | length > 0 else none }}' as missing,
+  {{ keys[0] }} as business_key,
+  {{ config.get('meta').get('business_keys')[0] }} as model_key
+`,
+  });
+  const compiled = compileModel("cdc_orders", project, { ...DEFAULT_SETTINGS });
+  assert.match(compiled.sql, /meta_source_ingest_datetime as watermark/);
+  assert.match(compiled.sql, /'' as missing/);
+  assert.match(compiled.sql, /order_id as business_key/);
+  assert.match(compiled.sql, /order_id as model_key/);
+  assert.ok(!compiled.warnings.some((warning) => warning.includes("leftover") || warning.includes("incremental_col")));
+});
+
+
 
 
