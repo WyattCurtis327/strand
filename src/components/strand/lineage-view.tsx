@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { columnLineage, type ColumnStep, type ColumnVia } from "@/lib/dbt/columns";
-import { buildLineage, lineageIntro, lineagePath, relatedIds } from "@/lib/dbt/lineage";
+import { buildLineage, lineageIntro, lineagePath, relatedIds, type NodeStyle } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
 
@@ -33,13 +33,22 @@ export function LineageView() {
   const setTab = useStrand((s) => s.setTab);
   const settings = useStrand((s) => s.settings);
   const [scope, setScope] = useState<"model" | "project">("model");
+  const [nodeStyle, setNodeStyle] = useState<NodeStyle>(() => {
+    try {
+      const saved = localStorage.getItem("strand.lineage.nodes");
+      if (saved === "name" || saved === "wrap" || saved === "rail" || saved === "full") return saved;
+    } catch {
+      /* ignore */
+    }
+    return "full";
+  });
   const [column, setColumn] = useState("");
   const [pathIndex, setPathIndex] = useState(0);
   const columnLock = useRef(false);
   const focus = selected || project.models[0]?.name || "";
   const graph = useMemo(
-    () => buildLineage(project, scope === "model" ? focus : undefined),
-    [project, scope, focus],
+    () => buildLineage(project, scope === "model" ? focus : undefined, nodeStyle),
+    [project, scope, focus, nodeStyle],
   );
   const path = useMemo(() => (focus ? lineagePath(project, focus) : []), [project, focus]);
   const keep = useMemo(() => (focus ? relatedIds(focus, graph.edges) : new Set<string>()), [focus, graph.edges]);
@@ -231,6 +240,22 @@ export function LineageView() {
         <Button variant="quiet" onClick={() => commit({ ...viewRef.current, k: Math.max(0.35, viewRef.current.k / 1.12) })}>
           Zoom out
         </Button>
+        {(["full", "name", "wrap", "rail"] as const).map((style) => (
+          <Button
+            key={style}
+            variant={nodeStyle === style ? "primary" : "quiet"}
+            onClick={() => {
+              setNodeStyle(style);
+              try {
+                localStorage.setItem("strand.lineage.nodes", style);
+              } catch {
+                /* ignore */
+              }
+            }}
+          >
+            {style === "full" ? "Full" : style === "name" ? "Name" : style === "wrap" ? "Wrap" : "Rail"}
+          </Button>
+        ))}
         <p className="text-sm text-muted">Drag to pan.</p>
         {column ? (
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-subtle">
@@ -291,9 +316,9 @@ export function LineageView() {
                 const onColumn = Boolean(column && columnNodes.has(edge.from) && columnNodes.has(edge.to));
                 const via = column ? edgeVia(edge.from, edge.to) : null;
                 const x1 = from.x + from.w;
-                const y1 = from.y + 28;
+                const y1 = from.y + from.h / 2;
                 const x2 = to.x;
-                const y2 = to.y + 28;
+                const y2 = to.y + to.h / 2;
                 const bend = Math.max(28, (x2 - x1) / 2);
                 return (
                   <path
@@ -317,6 +342,16 @@ export function LineageView() {
               const dim = column ? !columnNodes.has(node.id) : scope === "project" && focus ? !keep.has(node.id) : false;
               const hop = column ? hopById.get(node.id) : undefined;
               const names = column ? columnOn(node.id) : [];
+              const subtitle = names.length
+                ? `${names.join(", ")}${hop ? ` · ${viaLabel(hop)}` : ""}`
+                : node.kind === "source"
+                  ? `${node.sub} source`
+                  : node.kind === "package"
+                    ? `${node.sub} project`
+                    : node.sub;
+              const hideSub = nodeStyle === "name" || ((nodeStyle === "wrap" || nodeStyle === "rail") && subtitle === "Model" && !names.length);
+              const kindBar = node.kind === "source" ? "var(--color-pass)" : node.kind === "package" ? "var(--color-star)" : undefined;
+              const bar = hop ? VIA_STROKE[hop.via] : nodeStyle === "rail" ? kindBar : undefined;
               return (
                 <button
                   key={node.id}
@@ -335,20 +370,12 @@ export function LineageView() {
                     left: node.x,
                     top: node.y,
                     width: node.w,
-                    height: 56,
-                    boxShadow: hop ? `inset 3px 0 0 ${VIA_STROKE[hop.via]}` : undefined,
+                    height: node.h,
+                    boxShadow: bar ? `inset 3px 0 0 ${bar}` : undefined,
                   }}
                 >
-                  <span className="whitespace-nowrap font-mono text-sm text-fg">{node.title}</span>
-                  <span className="truncate text-sm text-subtle">
-                    {names.length
-                      ? `${names.join(", ")}${hop ? ` · ${viaLabel(hop)}` : ""}`
-                      : node.kind === "source"
-                        ? `${node.sub} source`
-                        : node.kind === "package"
-                          ? `${node.sub} project`
-                          : node.sub}
-                  </span>
+                  <span className={cx("font-mono text-sm text-fg", nodeStyle === "wrap" ? "leading-snug break-words" : "whitespace-nowrap")}>{node.title}</span>
+                  {hideSub ? null : <span className="truncate text-sm text-subtle">{subtitle}</span>}
                 </button>
               );
             })}

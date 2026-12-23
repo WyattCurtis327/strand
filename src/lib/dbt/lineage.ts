@@ -2,6 +2,8 @@ import { inferLayer, LAYER_LABEL, scanDependencies, type Project } from "./compi
 
 export type NodeKind = "model" | "source" | "package";
 
+export type NodeStyle = "full" | "name" | "wrap" | "rail";
+
 export type GNode = {
   id: string;
   kind: NodeKind;
@@ -10,6 +12,7 @@ export type GNode = {
   x: number;
   y: number;
   w: number;
+  h: number;
 };
 
 export type Graph = {
@@ -36,6 +39,15 @@ const HEADER = 28;
 
 function nodeWidth(label: string): number {
   return Math.max(NODE_W, Math.ceil(label.length * 8.6) + 36);
+}
+
+function cardSize(style: NodeStyle, labels: string[]): { w: (label: string) => number; h: number } {
+  if (style === "wrap") {
+    const lines = Math.max(1, ...labels.map((label) => Math.ceil(label.length / 24)));
+    return { w: () => 240, h: 18 + Math.min(4, lines) * 18 };
+  }
+  if (style === "name" || style === "rail") return { w: nodeWidth, h: 40 };
+  return { w: nodeWidth, h: NODE_H };
 }
 
 type NodeInfo = { id: string; label: string; kind: NodeKind; sub: string };
@@ -134,7 +146,7 @@ export function relatedIds(selected: string, edges: { from: string; to: string }
   return new Set([...walk(selected, up), ...walk(selected, down)]);
 }
 
-function layout(info: Map<string, NodeInfo>, parents: Map<string, string[]>, edges: { from: string; to: string }[]): Graph {
+function layout(info: Map<string, NodeInfo>, parents: Map<string, string[]>, edges: { from: string; to: string }[], style: NodeStyle = "full"): Graph {
   const memo = new Map<string, number>();
   const visiting = new Set<string>();
   const depthOf = (id: string): number => {
@@ -159,28 +171,29 @@ function layout(info: Map<string, NodeInfo>, parents: Map<string, string[]>, edg
   const keys = [...layers.keys()].sort((a, b) => a - b);
   const nodes: GNode[] = [];
   const headers: { x: number; label: string }[] = [];
-  let height = HEADER + NODE_H;
+  const size = cardSize(style, [...info.values()].map((node) => node.label));
+  let height = HEADER + size.h;
   let x = 0;
   let width = NODE_W;
   keys.forEach((key) => {
     const ids = layers.get(key) ?? [];
-    const colW = Math.max(NODE_W, ...ids.map((id) => nodeWidth(info.get(id)?.label ?? id)));
+    const colW = Math.max(NODE_W, ...ids.map((id) => size.w(info.get(id)?.label ?? id)));
     const colNodes: GNode[] = ids.map((id, row) => {
       const node = info.get(id)!;
-      return { id, kind: node.kind, title: node.label, sub: node.sub, x, y: HEADER + row * (NODE_H + GAP_Y), w: colW };
+      return { id, kind: node.kind, title: node.label, sub: node.sub, x, y: HEADER + row * (size.h + GAP_Y), w: colW, h: size.h };
     });
     headers.push({ x, label: columnLabel(colNodes) });
     nodes.push(...colNodes);
-    height = Math.max(height, HEADER + ids.length * (NODE_H + GAP_Y) - GAP_Y);
+    height = Math.max(height, HEADER + ids.length * (size.h + GAP_Y) - GAP_Y);
     x += colW + GAP_X;
     width = x - GAP_X;
   });
   return { nodes, edges, headers, width: width + 8, height: height + 8 };
 }
 
-export function buildLineage(project: Project, focus?: string): Graph {
+export function buildLineage(project: Project, focus?: string, style: NodeStyle = "full"): Graph {
   const graph = collect(project);
-  if (!focus || !graph.info.has(focus)) return layout(graph.info, graph.parents, graph.edges);
+  if (!focus || !graph.info.has(focus)) return layout(graph.info, graph.parents, graph.edges, style);
   const keep = relatedIds(focus, graph.edges);
   const info = new Map([...graph.info].filter(([id]) => keep.has(id)));
   const parents = new Map<string, string[]>();
@@ -188,7 +201,7 @@ export function buildLineage(project: Project, focus?: string): Graph {
     if (keep.has(id)) parents.set(id, list.filter((parent) => keep.has(parent)));
   }
   const edges = graph.edges.filter((edge) => keep.has(edge.from) && keep.has(edge.to));
-  return layout(info, parents, edges);
+  return layout(info, parents, edges, style);
 }
 
 function walkIds(start: string, next: (id: string) => string[]): Set<string> {
