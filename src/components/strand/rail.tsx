@@ -438,8 +438,61 @@ export function Rail({
           onToggle={() => setShowModels((value) => !value)}
           className={showModels ? "min-h-0 flex-1" : undefined}
         >
-          <div className="min-h-0 flex-1 overflow-auto px-3 pb-3">
-            <label className="block px-1">
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 overflow-auto px-3 pb-3">
+              <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
+              {readOnly ? (
+                <p className="mt-3 px-1 text-sm text-subtle">Read only. Models, sources, and vars stay as they were loaded.</p>
+              ) : (
+                <form
+                  className="mt-3 flex gap-2 px-1"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const error = addModel(draft);
+                    setDraftError(error);
+                    if (!error) {
+                      setDraft("");
+                      setTab("compile");
+                      onClose();
+                    }
+                  }}
+                >
+                  <input
+                    value={draft}
+                    onChange={(event) => {
+                      setDraft(event.target.value);
+                      setDraftError(null);
+                    }}
+                    placeholder="new_model"
+                    aria-label="New model name"
+                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                  />
+                  <Button type="submit" variant="primary">
+                    Add
+                  </Button>
+                </form>
+              )}
+              {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
+              {!readOnly && selected ? (
+                <div className="mt-2 px-1">
+                  {confirming === selected ? (
+                    <div className="flex gap-2">
+                      <Button variant="quiet" onClick={() => deleteModel(selected)}>
+                        Delete {selected}
+                      </Button>
+                      <Button variant="ghost" onClick={() => setConfirming(null)}>
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button variant="ghost" onClick={() => setConfirming(selected)}>
+                      Delete model
+                    </Button>
+                  )}
+                </div>
+              ) : null}
+            </div>
+            <label className="shrink-0 border-t border-border px-3 py-2">
               <span className="sr-only">Search models</span>
               <input
                 value={query}
@@ -448,57 +501,6 @@ export function Rail({
                 className={controlClass}
               />
             </label>
-            <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
-            {readOnly ? (
-              <p className="mt-3 px-1 text-sm text-subtle">Read only. Models, sources, and vars stay as they were loaded.</p>
-            ) : (
-              <form
-                className="mt-3 flex gap-2 px-1"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const error = addModel(draft);
-                  setDraftError(error);
-                  if (!error) {
-                    setDraft("");
-                    setTab("compile");
-                    onClose();
-                  }
-                }}
-              >
-                <input
-                  value={draft}
-                  onChange={(event) => {
-                    setDraft(event.target.value);
-                    setDraftError(null);
-                  }}
-                  placeholder="new_model"
-                  aria-label="New model name"
-                  className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-                />
-                <Button type="submit" variant="primary">
-                  Add
-                </Button>
-              </form>
-            )}
-            {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
-            {!readOnly && selected ? (
-              <div className="mt-2 px-1">
-                {confirming === selected ? (
-                  <div className="flex gap-2">
-                    <Button variant="quiet" onClick={() => deleteModel(selected)}>
-                      Delete {selected}
-                    </Button>
-                    <Button variant="ghost" onClick={() => setConfirming(null)}>
-                      Cancel
-                    </Button>
-                  </div>
-                ) : (
-                  <Button variant="ghost" onClick={() => setConfirming(selected)}>
-                    Delete model
-                  </Button>
-                )}
-              </div>
-            ) : null}
           </div>
         </PaneSection>
         <PaneSection title="Sources" count={project.sources.length} open={showSources} onToggle={() => setShowSources((value) => !value)}>
