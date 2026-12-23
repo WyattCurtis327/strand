@@ -90,6 +90,18 @@ export type Project = {
     columns?: { name: string; description: string }[];
     rows?: number;
   }[];
+  /** Edges from target/.../column_lineage parquet. Not written back and not kept in browser storage. */
+  columnEdges?: ColumnEdge[];
+  columnLineageNote?: string;
+};
+
+export type ColumnEdge = {
+  node: string;
+  column: string;
+  parent: string;
+  parentColumn: string;
+  via: "direct" | "rename" | "expression" | "star" | "here";
+  parentKind: "model" | "source";
 };
 
 /** A folder or GitHub project is viewed in the browser and never written back. */

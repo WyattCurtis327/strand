@@ -346,3 +346,40 @@ test("readDirectory walks nested folders and skips package builds", async () => 
   await readDirectory(tree, "pilot", [], (progress) => seen.push(progress.label));
   assert.deepEqual(seen, ["Reading 1 file…", "Reading 2 files…", "Reading 3 files…", "Reading 4 files…"]);
 });
+
+test("readDirectory keeps the column_lineage parquet and skips the rest of target", async () => {
+  const file = (name: string, text: string): DirectoryEntry => ({
+    kind: "file",
+    name,
+    getFile: async () => new File([text], name),
+  });
+  const dir = (name: string, children: Record<string, DirectoryEntry>): DirectoryEntry => ({
+    kind: "directory",
+    name,
+    entries: async function* () {
+      for (const [childName, child] of Object.entries(children)) yield [childName, child];
+    },
+  });
+  const tree = dir("pilot", {
+    "dbt_project.yml": file("dbt_project.yml", "name: pilot\n"),
+    target: dir("target", {
+      compiled: dir("compiled", { "skip.sql": file("skip.sql", "select 9") }),
+      metadata: dir("metadata", {
+        private: dir("private", {
+          metadata: dir("metadata", {
+            compile: dir("compile", {
+              column_lineage: dir("column_lineage", { "v1_0.parquet": file("v1_0.parquet", "parquet") }),
+              columns: dir("columns", { "v1_0.parquet": file("v1_0.parquet", "columns") }),
+            }),
+          }),
+        }),
+      }),
+    }),
+  });
+  const files = await readDirectory(tree, "pilot");
+  assert.deepEqual(
+    files.lineage.map((item) => item.path),
+    ["pilot/target/metadata/private/metadata/compile/column_lineage/v1_0.parquet"],
+  );
+  assert.equal(files.some((item) => item.path.includes("compiled")), false);
+});

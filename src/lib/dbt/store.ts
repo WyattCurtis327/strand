@@ -254,7 +254,9 @@ export const useStrand = create<StrandState>()(
       skipHydration: true,
       storage: createJSONStorage(storage),
       partialize: (state) => ({
-        project: state.project,
+        project: state.project.columnEdges || state.project.columnLineageNote
+          ? { ...state.project, columnEdges: undefined, columnLineageNote: undefined }
+          : state.project,
         settings: state.settings,
         selected: state.selected,
         tab: state.tab,

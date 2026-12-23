@@ -1,7 +1,9 @@
 import { parse, parseAllDocuments } from "yaml";
+import { isColumnLineageParquet, type LineageFile } from "./column-lineage-file.ts";
 import { extractConfig, renderSnippet, type MacroDef, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
 
 export type TextFile = { path: string; text: string };
+export type ScannedFiles = TextFile[] & { lineage: LineageFile[] };
 
 export type GithubLocator = {
   owner: string;
@@ -39,6 +41,33 @@ function allowPackageDir(path: string): boolean {
   const rest = parts.slice(idx + 1);
   if (rest.length <= 1) return true;
   return rest[1] === "macros";
+}
+
+const SKIP_TARGET = new Set(["compiled", "data", "run", "snapshots", ".lsp", "dbt_cloud_defer", "ephemeral", "generic_tests", "index", "logs"]);
+const LINEAGE_BYTES = 80_000_000;
+
+function scanned(out: TextFile[]): ScannedFiles {
+  const files = out as ScannedFiles;
+  if (!files.lineage) files.lineage = [];
+  return files;
+}
+
+async function readColumnLineageDir(entry: DirectoryEntry, prefix: string, lineage: LineageFile[], onProgress?: (progress: LoadProgress) => void): Promise<void> {
+  const entries = entry.entries?.();
+  if (!entries) return;
+  for await (const [name, child] of entries) {
+    if (SKIP_TARGET.has(name)) continue;
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (child.kind === "directory") {
+      await readColumnLineageDir(child, path, lineage, onProgress);
+      continue;
+    }
+    if (!isColumnLineageParquet(path)) continue;
+    const file = await child.getFile?.();
+    if (!file || file.size > LINEAGE_BYTES) continue;
+    lineage.push({ path, bytes: await file.arrayBuffer() });
+    onProgress?.({ done: lineage.length, total: 0, label: "Reading dbt column lineage…" });
+  }
 }
 
 function keepLoadedFile(path: string): boolean {
@@ -875,15 +904,20 @@ export async function readDirectory(
   prefix: string,
   out: TextFile[] = [],
   onProgress?: (progress: LoadProgress) => void,
-): Promise<TextFile[]> {
+): Promise<ScannedFiles> {
+  const files = scanned(out);
   const entries = entry.entries?.();
-  if (!entries) return out;
+  if (!entries) return files;
   for await (const [name, child] of entries) {
     if (child.kind === "directory") {
-      if (SKIP_DIRS.has(name)) continue;
       const next = prefix ? `${prefix}/${name}` : name;
+      if (name === "target") {
+        await readColumnLineageDir(child, next, files.lineage, onProgress);
+        continue;
+      }
+      if (SKIP_DIRS.has(name)) continue;
       if (!allowPackageDir(next)) continue;
-      await readDirectory(child, next, out, onProgress);
+      await readDirectory(child, next, files, onProgress);
       continue;
     }
     const path = prefix ? `${prefix}/${name}` : name;
@@ -909,18 +943,19 @@ export async function readDirectory(
       label: `Reading ${out.length} file${out.length === 1 ? "" : "s"}…`,
     });
   }
-  return out;
+  return files;
 }
 
-export async function readChosenFiles(list: FileList, onProgress?: (progress: LoadProgress) => void): Promise<TextFile[]> {
+export async function readChosenFiles(list: FileList, onProgress?: (progress: LoadProgress) => void): Promise<ScannedFiles> {
   const files = [...list];
-  const out: TextFile[] = [];
+  const out = scanned([]);
   for (let index = 0; index < files.length; index += 1) {
     const file = files[index];
     const named = file as File & { webkitRelativePath?: string };
     const path = named.webkitRelativePath || file.name;
-    if (/\.csv$/i.test(path)) out.push({ path, text: file.size <= MAX_BYTES ? await file.text() : "" });
-    else if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES) out.push({ path, text: await file.text() });
+    if (isColumnLineageParquet(path) && file.size <= LINEAGE_BYTES) out.lineage.push({ path, bytes: await file.arrayBuffer() });
+    else if (/\.csv$/i.test(path)) out.push({ path, text: file.size <= MAX_BYTES ? await file.text() : "" });
+    else if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES && keepLoadedFile(path)) out.push({ path, text: await file.text() });
     onProgress?.({
       done: index + 1,
       total: files.length,

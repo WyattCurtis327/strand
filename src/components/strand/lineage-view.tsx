@@ -12,6 +12,11 @@ const VIA: Record<ColumnVia, string> = {
   here: "defined here",
 };
 
+function viaLabel(step: ColumnStep): string {
+  if (step.via === "here" && !step.expression) return "not named in the compiled select";
+  return VIA[step.via];
+}
+
 export function LineageView() {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
@@ -145,8 +150,11 @@ export function LineageView() {
         <div className="min-w-0">
           <h1 className="text-lg font-medium tracking-tight">Lineage</h1>
           <p className="max-w-xl text-sm text-muted">
-            Select a model, then a column, to follow that field from its source through every rename.
+            {project.columnEdges?.length
+              ? "Column lineage is dbt's, read from the column_lineage file in target. No token."
+              : "Select a model, then a column, to follow that field from its source through every rename."}
           </p>
+          {project.columnLineageNote ? <p className="max-w-xl text-sm text-subtle">{project.columnLineageNote}</p> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="min-w-40">
@@ -385,7 +393,7 @@ function ColumnTrail({
   return (
     <ol className="px-4 py-3">
       {steps.map((step, index) => {
-        const showExpr = step.expression && step.via !== "direct" && step.via !== "here" && step.via !== "star";
+        const showExpr = step.expression && step.via !== "direct" && step.via !== "star" && !(step.via === "here" && !step.expression);
         return (
           <li key={`${step.id}.${step.column}.${index}`} className="relative pb-3 pl-4 last:pb-0">
             {linked && index < steps.length - 1 ? <span aria-hidden className="absolute top-3 bottom-0 left-[5px] w-px bg-border" /> : null}
@@ -404,7 +412,7 @@ function ColumnTrail({
                 <span className="block truncate text-sm text-subtle">{step.label}</span>
               </p>
             )}
-            <p className="text-sm text-muted">{VIA[step.via]}</p>
+            <p className="text-sm text-muted">{viaLabel(step)}</p>
             {showExpr ? <pre className="mt-1 max-h-24 overflow-auto font-mono text-sm leading-relaxed whitespace-pre-wrap text-subtle">{step.expression}</pre> : null}
           </li>
         );

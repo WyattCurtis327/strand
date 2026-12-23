@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, UnfoldHorizontal, UnfoldVertical } from "lucide-react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type Project, type SourceDef } from "@/lib/dbt/compile";
+import { readColumnLineageFiles } from "@/lib/dbt/column-lineage-file";
 import {
   directoryPermission,
   loadGithubProject,
@@ -11,6 +12,7 @@ import {
   rememberDirectory,
   type DirectoryEntry,
   type LoadProgress,
+  type ScannedFiles,
 } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
@@ -145,10 +147,16 @@ export function Rail({
     }
   }
 
-  async function finishFolder(files: { path: string; text: string }[], label: string, handleId?: string, keepPlace = false) {
-    report({ done: files.length, total: Math.max(files.length, 1), label: "Reading the project…" });
+  async function finishFolder(files: ScannedFiles, label: string, handleId?: string, keepPlace = false) {
+    report({ done: files.length, total: Math.max(files.length, 1), label: files.lineage.length ? "Reading dbt column lineage…" : "Reading the project…" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     const loaded = projectFromFiles(files, { kind: "folder", label, ...(handleId ? { handleId } : {}) });
+    if (files.lineage.length) {
+      const recorded = await readColumnLineageFiles(files.lineage);
+      loaded.project.columnEdges = recorded.edges;
+      loaded.project.columnLineageNote = recorded.note;
+      if (recorded.note) loaded.issues.push(recorded.note);
+    }
     if (!loaded.project.models.length && !loaded.project.sources.length) {
       setLoadIssues(loaded.issues);
       setLoadStatus(loaded.issues[0] ?? "No dbt project was found in that folder.");
