@@ -26,6 +26,7 @@ export function StrandApp() {
   const setHydrated = useStrand((s) => s.setHydrated);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [tallRail, setTallRail] = useState(false);
+  const [wideRail, setWideRail] = useState(false);
 
   useEffect(() => {
     void Promise.resolve(useStrand.persist.rehydrate()).finally(() => setHydrated(true));
@@ -39,7 +40,7 @@ export function StrandApp() {
 
   return (
     <div className="flex h-dvh min-h-0 flex-col bg-bg text-fg">
-      <header className={cx("border-b border-border", tallRail && "md:pl-96")}>
+      <header className={cx("border-b border-border", tallRail && (wideRail ? "md:pl-[42rem]" : "md:pl-96"))}>
         <div className="flex items-start justify-between gap-3 px-4 pt-4">
           <div className="min-w-0">
             <div className="flex items-center gap-3">
@@ -173,8 +174,15 @@ export function StrandApp() {
           </label>
         </div>
       </header>
-      <div className={cx("relative flex min-h-0 flex-1", tallRail && "md:pl-96")}>
-        <Rail open={modelsOpen} tall={tallRail} onToggleTall={() => setTallRail((value) => !value)} onClose={() => setModelsOpen(false)} />
+      <div className={cx("relative flex min-h-0 flex-1", tallRail && (wideRail ? "md:pl-[42rem]" : "md:pl-96"))}>
+        <Rail
+          open={modelsOpen}
+          tall={tallRail}
+          wide={wideRail}
+          onToggleTall={() => setTallRail((value) => !value)}
+          onToggleWide={() => setWideRail((value) => !value)}
+          onClose={() => setModelsOpen(false)}
+        />
         <main className="min-w-0 flex-1 overflow-auto">
           {tab === "compile" ? <CompileView /> : null}
           {tab === "lineage" ? <LineageView /> : null}

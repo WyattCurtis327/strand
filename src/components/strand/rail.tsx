@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, UnfoldVertical } from "lucide-react";
+import { ChevronRight, UnfoldHorizontal, UnfoldVertical } from "lucide-react";
 import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
@@ -9,12 +9,16 @@ export function Rail({
   open,
   onClose,
   tall,
+  wide,
   onToggleTall,
+  onToggleWide,
 }: {
   open: boolean;
   onClose: () => void;
   tall: boolean;
+  wide: boolean;
   onToggleTall: () => void;
+  onToggleWide: () => void;
 }) {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
@@ -129,8 +133,16 @@ export function Rail({
       className={cx(
         "z-20 min-h-0 flex-col border-border bg-surface",
         tall
-          ? cx(open ? "fixed inset-0 z-30 flex" : "hidden", "md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:w-96 md:border-r")
-          : cx(open ? "fixed inset-0 flex" : "hidden", "md:static md:flex md:w-96 md:shrink-0 md:border-r"),
+          ? cx(
+              open ? "fixed inset-0 z-30 flex" : "hidden",
+              "md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:border-r",
+              wide ? "md:w-[42rem]" : "md:w-96",
+            )
+          : cx(
+              open ? "fixed inset-0 flex" : "hidden",
+              "md:static md:flex md:shrink-0 md:border-r",
+              wide ? "md:w-[42rem]" : "md:w-96",
+            ),
       )}
     >
       <div className="border-b border-border">
@@ -149,6 +161,10 @@ export function Rail({
             <span className="shrink-0 text-sm">Project</span>
             {projectOpen ? null : <span className="truncate font-mono text-sm text-fg">{project.name}</span>}
           </button>
+          <Button className="hidden shrink-0 md:inline-flex" variant="ghost" aria-pressed={wide} onClick={onToggleWide}>
+            <UnfoldHorizontal aria-hidden className="size-4" strokeWidth={1.75} />
+            {wide ? "Narrower" : "Wider"}
+          </Button>
           <Button className="hidden shrink-0 md:inline-flex" variant="ghost" aria-pressed={tall} onClick={onToggleTall}>
             <UnfoldVertical aria-hidden className="size-4" strokeWidth={1.75} />
             {tall ? "Shorter" : "Full height"}
