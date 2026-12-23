@@ -40,6 +40,12 @@ export type Project = {
   reference?: ProjectReference;
 };
 
+/** A folder or GitHub project is viewed in the browser and never written back. */
+export function isReadOnlyProject(project: Project): boolean {
+  const kind = project.reference?.kind;
+  return kind === "folder" || kind === "github";
+}
+
 export type ModelConfig = {
   materialized: string;
   uniqueKey: string | null;

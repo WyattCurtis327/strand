@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { compileModel, inferLayer, LAYER_LABEL } from "@/lib/dbt/compile";
+import { compileModel, inferLayer, isReadOnlyProject, LAYER_LABEL } from "@/lib/dbt/compile";
 import { useStrand } from "@/lib/dbt/store";
 import { SqlText } from "./sql-text";
 import { Button, useCopy } from "./ui";
@@ -46,9 +46,10 @@ export function CompileView() {
           <textarea
             value={model.sql}
             onChange={(event) => updateSql(model.name, event.target.value)}
+            readOnly={isReadOnlyProject(project)}
             spellCheck={false}
             aria-label={`${model.name} SQL`}
-            className="min-h-80 w-full flex-1 resize-none bg-bg px-4 pb-6 font-mono text-base leading-relaxed text-fg outline-none md:min-h-0 md:text-sm"
+            className="min-h-80 w-full flex-1 resize-none bg-bg px-4 pb-6 font-mono text-base leading-relaxed text-fg outline-none read-only:text-muted md:min-h-0 md:text-sm"
           />
         </section>
         <section className="flex min-h-0 min-w-0 flex-col overflow-hidden">

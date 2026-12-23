@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import type { CompileSettings, ModelDef, Project, SourceDef } from "./compile";
+import { isReadOnlyProject, type CompileSettings, type ModelDef, type Project, type SourceDef } from "./compile";
 import { DEFAULT_SETTINGS, sampleProject } from "./sample";
 
 export type TabId = "compile" | "lineage" | "docs";
@@ -78,15 +78,21 @@ export const useStrand = create<StrandState>()(
       setTab: (tab) => set({ tab }),
       setSelected: (selected) => set({ selected }),
       updateSettings: (patch) => set({ settings: { ...get().settings, ...patch } }),
-      renameProject: (name) => set({ project: { ...get().project, name } }),
-      updateSql: (name, sql) =>
+      renameProject: (name) => {
+        if (isReadOnlyProject(get().project)) return;
+        set({ project: { ...get().project, name } });
+      },
+      updateSql: (name, sql) => {
+        if (isReadOnlyProject(get().project)) return;
         set({
           project: {
             ...get().project,
             models: get().project.models.map((model) => (model.name === name ? { ...model, sql } : model)),
           },
-        }),
-      updateDescription: (name, description) =>
+        });
+      },
+      updateDescription: (name, description) => {
+        if (isReadOnlyProject(get().project)) return;
         set({
           project: {
             ...get().project,
@@ -94,8 +100,10 @@ export const useStrand = create<StrandState>()(
               model.name === name ? { ...model, description } : model,
             ),
           },
-        }),
+        });
+      },
       addModel: (raw) => {
+        if (isReadOnlyProject(get().project)) return "This project is read only.";
         const name = raw.trim();
         if (!NAME_RE.test(name)) return "Use a letter or underscore, then letters, numbers, or underscores.";
         if (get().project.models.some((model) => model.name === name)) return "That model name is already in the project.";
@@ -112,12 +120,13 @@ export const useStrand = create<StrandState>()(
         return null;
       },
       deleteModel: (name) => {
+        if (isReadOnlyProject(get().project)) return;
         const models = get().project.models.filter((model) => model.name !== name);
         const selected = get().selected === name ? (models[0]?.name ?? "") : get().selected;
         set({ project: { ...get().project, models }, selected });
       },
       importModels: (incoming) => {
-        if (!incoming.length) return;
+        if (!incoming.length || isReadOnlyProject(get().project)) return;
         const models = [...get().project.models];
         for (const item of incoming) {
           const name = item.name.trim();
@@ -145,25 +154,34 @@ export const useStrand = create<StrandState>()(
         });
       },
       updateVar: (index, patch) => {
+        if (isReadOnlyProject(get().project)) return;
         const vars = get().project.vars.map((row, i) => (i === index ? { ...row, ...patch } : row));
         set({ project: { ...get().project, vars } });
       },
-      addVar: () => set({ project: { ...get().project, vars: [...get().project.vars, { key: "", value: "" }] } }),
-      removeVar: (index) =>
-        set({ project: { ...get().project, vars: get().project.vars.filter((_, i) => i !== index) } }),
+      addVar: () => {
+        if (isReadOnlyProject(get().project)) return;
+        set({ project: { ...get().project, vars: [...get().project.vars, { key: "", value: "" }] } });
+      },
+      removeVar: (index) => {
+        if (isReadOnlyProject(get().project)) return;
+        set({ project: { ...get().project, vars: get().project.vars.filter((_, i) => i !== index) } });
+      },
       addSource: (source) => {
+        if (isReadOnlyProject(get().project)) return;
         const sources = get().project.sources.filter(
           (item) => !(item.source === source.source && item.table === source.table),
         );
         set({ project: { ...get().project, sources: [...sources, source] } });
       },
-      removeSource: (source, table) =>
+      removeSource: (source, table) => {
+        if (isReadOnlyProject(get().project)) return;
         set({
           project: {
             ...get().project,
             sources: get().project.sources.filter((item) => !(item.source === source && item.table === table)),
           },
-        }),
+        });
+      },
       reset: () =>
         set({
           project: sampleProject(),

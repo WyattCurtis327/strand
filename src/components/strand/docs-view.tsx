@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { documentModel, toMarkdown } from "@/lib/dbt/analyze";
-import { compileModel } from "@/lib/dbt/compile";
+import { compileModel, isReadOnlyProject } from "@/lib/dbt/compile";
 import { lineageIntro } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx, useCopy } from "./ui";
@@ -47,9 +47,10 @@ export function DocsView() {
         <textarea
           value={model.description}
           onChange={(event) => updateDescription(model.name, event.target.value)}
+          readOnly={isReadOnlyProject(project)}
           rows={2}
           placeholder="What this model is for."
-          className={cx(controlClass, "mt-1 h-auto py-3 leading-normal")}
+          className={cx(controlClass, "mt-1 h-auto py-3 leading-normal read-only:text-muted")}
         />
       </label>
       <p className="mt-4 text-pretty text-base leading-relaxed">{doc.narrative}</p>

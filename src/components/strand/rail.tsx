@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { inferLayer, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
+import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
 import { loadGithubProject, projectFromFiles, readChosenFiles, readDirectory, type DirectoryEntry } from "@/lib/dbt/project-import";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx, FieldLabel } from "./ui";
@@ -36,6 +36,7 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
   const [loading, setLoading] = useState(false);
   const needle = query.trim().toLowerCase();
   const models = project.models.filter((model) => !needle || model.name.toLowerCase().includes(needle));
+  const readOnly = isReadOnlyProject(project);
 
   function choose(name: string) {
     setSelected(name);
@@ -121,6 +122,7 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
           <input
             value={project.name}
             onChange={(event) => renameProject(event.target.value)}
+            readOnly={readOnly}
             className={cx(controlClass, "mt-1")}
             aria-label="Project name"
           />
@@ -187,7 +189,9 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
         <Button className="w-full" disabled={loading} onClick={() => void chooseFolder()}>
           Choose folder
         </Button>
-        <p className="text-sm text-subtle">Public repos load in the browser. Private projects need the folder.</p>
+        <p className="text-sm text-subtle">
+          Public repos load in the browser. A local folder is opened read only. Nothing is written back.
+        </p>
         {project.reference ? (
           <p className="truncate font-mono text-sm text-muted">
             {project.reference.href ? (
@@ -225,35 +229,39 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
         <p className="mt-4 px-1 text-sm text-subtle">Models</p>
         <ModelTree models={models} selected={selected} filtering={needle.length > 0} onChoose={choose} />
 
-        <form
-          className="mt-3 flex gap-2 px-1"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const error = addModel(draft);
-            setDraftError(error);
-            if (!error) {
-              setDraft("");
-              setTab("compile");
-              onClose();
-            }
-          }}
-        >
-          <input
-            value={draft}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setDraftError(null);
+        {readOnly ? (
+          <p className="mt-3 px-1 text-sm text-subtle">Read only. Models, sources, and vars stay as they were loaded.</p>
+        ) : (
+          <form
+            className="mt-3 flex gap-2 px-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const error = addModel(draft);
+              setDraftError(error);
+              if (!error) {
+                setDraft("");
+                setTab("compile");
+                onClose();
+              }
             }}
-            placeholder="new_model"
-            aria-label="New model name"
-            className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-          />
-          <Button type="submit" variant="primary">
-            Add
-          </Button>
-        </form>
+          >
+            <input
+              value={draft}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setDraftError(null);
+              }}
+              placeholder="new_model"
+              aria-label="New model name"
+              className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+            />
+            <Button type="submit" variant="primary">
+              Add
+            </Button>
+          </form>
+        )}
         {draftError ? <p className="mt-2 px-1 text-sm text-muted">{draftError}</p> : null}
-        {selected ? (
+        {!readOnly && selected ? (
           <div className="mt-2 px-1">
             {confirming === selected ? (
               <div className="flex gap-2">
@@ -284,83 +292,100 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
                   {source.database}.{source.schema}
                 </span>
               </span>
-              <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
-                Remove
-              </Button>
+              {!readOnly ? (
+                <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
+                  Remove
+                </Button>
+              ) : null}
             </li>
           ))}
         </ul>
-        <form
-          className="mt-2 grid grid-cols-2 gap-2 px-1"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const source: SourceDef = {
-              source: sourceDraft.source.trim(),
-              table: sourceDraft.table.trim(),
-              schema: sourceDraft.schema.trim() || sourceDraft.source.trim(),
-              database: settings.database || "analytics",
-              description: "",
-            };
-            if (!/^[A-Za-z_]\w*$/.test(source.source) || !/^[A-Za-z_]\w*$/.test(source.table)) return;
-            addSource(source);
-            setSourceDraft({ ...sourceDraft, table: "" });
-          }}
-        >
-          <input
-            value={sourceDraft.source}
-            onChange={(event) => setSourceDraft({ ...sourceDraft, source: event.target.value })}
-            aria-label="Source name"
-            placeholder="source"
-            className={cx(controlClass, "font-mono")}
-          />
-          <input
-            value={sourceDraft.table}
-            onChange={(event) => setSourceDraft({ ...sourceDraft, table: event.target.value })}
-            aria-label="Source table"
-            placeholder="table"
-            className={cx(controlClass, "font-mono")}
-          />
-          <input
-            value={sourceDraft.schema}
-            onChange={(event) => setSourceDraft({ ...sourceDraft, schema: event.target.value })}
-            aria-label="Source schema"
-            placeholder="schema"
-            className={cx(controlClass, "col-span-2 font-mono")}
-          />
-          <Button type="submit" className="col-span-2">
-            Add source
-          </Button>
-        </form>
+        {!readOnly ? (
+          <form
+            className="mt-2 grid grid-cols-2 gap-2 px-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const source: SourceDef = {
+                source: sourceDraft.source.trim(),
+                table: sourceDraft.table.trim(),
+                schema: sourceDraft.schema.trim() || sourceDraft.source.trim(),
+                database: settings.database || "analytics",
+                description: "",
+              };
+              if (!/^[A-Za-z_]\w*$/.test(source.source) || !/^[A-Za-z_]\w*$/.test(source.table)) return;
+              addSource(source);
+              setSourceDraft({ ...sourceDraft, table: "" });
+            }}
+          >
+            <input
+              value={sourceDraft.source}
+              onChange={(event) => setSourceDraft({ ...sourceDraft, source: event.target.value })}
+              aria-label="Source name"
+              placeholder="source"
+              className={cx(controlClass, "font-mono")}
+            />
+            <input
+              value={sourceDraft.table}
+              onChange={(event) => setSourceDraft({ ...sourceDraft, table: event.target.value })}
+              aria-label="Source table"
+              placeholder="table"
+              className={cx(controlClass, "font-mono")}
+            />
+            <input
+              value={sourceDraft.schema}
+              onChange={(event) => setSourceDraft({ ...sourceDraft, schema: event.target.value })}
+              aria-label="Source schema"
+              placeholder="schema"
+              className={cx(controlClass, "col-span-2 font-mono")}
+            />
+            <Button type="submit" className="col-span-2">
+              Add source
+            </Button>
+          </form>
+        ) : null}
 
         <p className="mt-6 px-1 text-sm text-subtle">Vars</p>
-        <ul className="mt-1 space-y-2 px-1">
-          {project.vars.map((row, index) => (
-            <li key={index} className="flex gap-2">
-              <input
-                value={row.key}
-                onChange={(event) => updateVar(index, { key: event.target.value })}
-                aria-label={`Var ${index + 1} name`}
-                placeholder="name"
-                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-              />
-              <input
-                value={row.value}
-                onChange={(event) => updateVar(index, { value: event.target.value })}
-                aria-label={`Var ${index + 1} value`}
-                placeholder="value"
-                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
-              />
-              <Button variant="ghost" onClick={() => removeVar(index)} aria-label={`Remove var ${row.key || index + 1}`}>
-                Remove
+        {readOnly ? (
+          <ul className="mt-1 space-y-1 px-2">
+            {project.vars.map((row) => (
+              <li key={row.key} className="truncate font-mono text-sm text-muted">
+                {row.key} = {row.value}
+              </li>
+            ))}
+            {project.vars.length === 0 ? <li className="text-sm text-subtle">No vars.</li> : null}
+          </ul>
+        ) : (
+          <>
+            <ul className="mt-1 space-y-2 px-1">
+              {project.vars.map((row, index) => (
+                <li key={index} className="flex gap-2">
+                  <input
+                    value={row.key}
+                    onChange={(event) => updateVar(index, { key: event.target.value })}
+                    aria-label={`Var ${index + 1} name`}
+                    placeholder="name"
+                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                  />
+                  <input
+                    value={row.value}
+                    onChange={(event) => updateVar(index, { value: event.target.value })}
+                    aria-label={`Var ${index + 1} value`}
+                    placeholder="value"
+                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                  />
+                  <Button variant="ghost" onClick={() => removeVar(index)} aria-label={`Remove var ${row.key || index + 1}`}>
+                    Remove
+                  </Button>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-2 px-1">
+              <Button variant="ghost" onClick={addVar}>
+                Add var
               </Button>
-            </li>
-          ))}
-        </ul>
-        <div className="mt-2 px-1">
-          <Button variant="ghost" onClick={addVar}>
-            Add var
-          </Button>
-        </div>
+            </div>
+          </>
+        )}
       </div>
       <div className="flex gap-2 border-t border-border p-3">
         <input
@@ -383,9 +408,11 @@ export function Rail({ open, onClose }: { open: boolean; onClose: () => void }) 
             event.target.value = "";
           }}
         />
-        <Button className="flex-1" onClick={() => fileRef.current?.click()}>
-          Upload SQL
-        </Button>
+        {!readOnly ? (
+          <Button className="flex-1" onClick={() => fileRef.current?.click()}>
+            Upload SQL
+          </Button>
+        ) : null}
         <Button className="flex-1" onClick={reset}>
           Reset sample
         </Button>
