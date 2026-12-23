@@ -26,7 +26,7 @@ export function StrandApp() {
   const setSelected = useStrand((s) => s.setSelected);
   const setHydrated = useStrand((s) => s.setHydrated);
   const [modelsOpen, setModelsOpen] = useState(false);
-  const [tallRail, setTallRail] = useState(false);
+  const [tallRail, setTallRail] = useState(true);
   const [wideRail, setWideRail] = useState(false);
   const [inspect, setInspect] = useState<Inspect | null>(null);
 
