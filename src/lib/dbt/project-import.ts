@@ -492,7 +492,12 @@ export function projectFromFiles(
     const kind = resourceKind(rel, spec);
     if (kind !== "snapshot" && kind !== "seed" && kind !== "test" && kind !== "analysis") continue;
     const stem = rel.split("/").pop()?.replace(/\.(sql|csv)$/i, "") || rel;
-    nodes.push({ kind, name: stem, path: rel });
+    nodes.push({
+      kind,
+      name: stem,
+      path: rel,
+      ...(kind === "analysis" && file.text.trim() ? { text: file.text } : {}),
+    });
   }
   nodes.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -770,8 +775,8 @@ export async function loadGithubProject(
   }
   const spec = seed[0] ? parseDbtProject(seed[0].text) : null;
   const keep = spec
-    ? [...spec.modelPaths, ...spec.snapshotPaths, ...spec.macroPaths]
-    : ["models", "snapshots", "macros"];
+    ? [...spec.modelPaths, ...spec.snapshotPaths, ...spec.macroPaths, ...spec.analysisPaths]
+    : ["models", "snapshots", "macros", "analyses"];
   const fetchPaths = wanted
     .map((item) => item.path ?? "")
     .filter((path) => path && underRoot(path, root) && path !== projectPath)
@@ -799,12 +804,13 @@ export async function loadGithubProject(
   await Promise.all(Array.from({ length: Math.min(6, fetchPaths.length) }, () => worker()));
   const have = new Set(files.map((file) => file.path));
   const seedPaths = spec?.seedPaths ?? ["seeds"];
-  const listedOnly = [...(spec?.testPaths ?? ["tests"]), ...(spec?.analysisPaths ?? ["analyses"])];
+  const testPaths = spec?.testPaths ?? ["tests"];
+  const analysisPaths = spec?.analysisPaths ?? ["analyses"];
   for (const item of tree) {
     if (item.type !== "blob" || !item.path || have.has(item.path) || !underRoot(item.path, root)) continue;
     const rel = relative(item.path, root);
     if (/\.csv$/i.test(rel) && inPaths(rel, seedPaths)) files.push({ path: item.path, text: "" });
-    else if (/\.sql$/i.test(rel) && inPaths(rel, listedOnly)) files.push({ path: item.path, text: "" });
+    else if (/\.sql$/i.test(rel) && (inPaths(rel, testPaths) || inPaths(rel, analysisPaths))) files.push({ path: item.path, text: "" });
   }
   onProgress?.({ done: total, total: Math.max(total, 1), label: "Reading the project…" });
   await new Promise((resolve) => setTimeout(resolve, 0));

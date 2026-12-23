@@ -80,8 +80,8 @@ export type Project = {
     tests: string[];
     analyses: string[];
   };
-  /** Resources other than models: snapshots, seeds, tests, and analyses. */
-  nodes?: { kind: "snapshot" | "seed" | "test" | "analysis"; name: string; path: string }[];
+  /** Resources other than models: snapshots, seeds, tests, and analyses. Analyses keep their SQL. */
+  nodes?: { kind: "snapshot" | "seed" | "test" | "analysis"; name: string; path: string; text?: string }[];
 };
 
 /** A folder or GitHub project is viewed in the browser and never written back. */

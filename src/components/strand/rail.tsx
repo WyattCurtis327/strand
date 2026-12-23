@@ -762,13 +762,23 @@ function structureGroups(project: Project): { id: string; label: string; hint: s
     list.push(source);
     bySource.set(source.source, list);
   }
-  const nodes = new Map<string, { name: string; path: string }[]>();
+  const nodes = new Map<string, { name: string; path: string; text?: string }[]>();
   for (const node of project.nodes ?? []) {
     const list = nodes.get(node.kind) ?? [];
     list.push(node);
     nodes.set(node.kind, list);
   }
-  const listed = (kind: string): StructureRow[] => (nodes.get(kind) ?? []).map((node) => ({ key: node.path, label: node.path, detail: "" }));
+  const listed = (kind: string): StructureRow[] =>
+    (nodes.get(kind) ?? []).map((node) =>
+      kind === "analysis"
+        ? {
+            key: node.path,
+            label: node.name,
+            detail: "",
+            info: [node.path, node.text?.trim() || "SQL was not loaded. Reload the project to read analyses."].join("\n\n"),
+          }
+        : { key: node.path, label: node.path, detail: "" },
+    );
   const groups = [
     {
       id: "models",

@@ -290,6 +290,7 @@ analysis-paths: [analyses]
   assert.deepEqual(loaded.project.packages, ["dbt-labs/dbt_utils"]);
   assert.equal(loaded.project.macros?.some((macro) => macro.name === "order_key"), true);
   assert.deepEqual(loaded.project.layout?.seeds, ["seeds"]);
+  assert.match(loaded.project.nodes?.find((node) => node.kind === "analysis")?.text ?? "", /count\(\*\)/);
 });
 
 test("readDirectory walks nested folders and skips package builds", async () => {
