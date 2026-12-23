@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { documentModel, toMarkdown } from "@/lib/dbt/analyze";
 import { compileModel, isReadOnlyProject } from "@/lib/dbt/compile";
 import { lineageIntro } from "@/lib/dbt/lineage";
@@ -6,6 +6,19 @@ import { useStrand } from "@/lib/dbt/store";
 import { CompileNotes } from "./compile-view";
 import type { Inspect } from "./resource-view";
 import { Button, controlClass, cx, useCopy } from "./ui";
+
+function saveMarkdown(name: string, markdown: string) {
+  const blob = new Blob([markdown], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
 
 export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => void }) {
   const project = useStrand((s) => s.project);
@@ -25,14 +38,6 @@ export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => 
   );
   const markdown = useMemo(() => (doc && compiled ? toMarkdown(doc, compiled.sql) : ""), [doc, compiled]);
   const fileName = `${(doc?.name ?? model?.name ?? "model").replace(/[^\w.-]+/g, "_")}.md`;
-  const fileHref = useMemo(() => {
-    if (!markdown) return "";
-    return URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
-  }, [markdown]);
-  useEffect(() => {
-    if (!fileHref) return;
-    return () => URL.revokeObjectURL(fileHref);
-  }, [fileHref]);
   const { copied, copy } = useCopy();
 
   if (!model || !compiled || !doc) {
@@ -50,13 +55,13 @@ export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => 
       <div className="mt-1 flex flex-wrap items-start justify-between gap-3">
         <h1 className="font-mono text-xl font-medium tracking-tight text-balance">{doc.name}</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href={fileHref}
-            download={fileName}
+          <button
+            type="button"
+            onClick={() => saveMarkdown(fileName, markdown)}
             className="inline-flex h-11 items-center justify-center rounded-sm bg-accent px-3 font-mono text-sm font-medium text-accent-fg hover:opacity-90"
           >
             {fileName}
-          </a>
+          </button>
           <Button variant="quiet" onClick={() => void copy("md", markdown)}>
             {copied === "md" ? "Copied" : "Copy markdown"}
           </Button>
