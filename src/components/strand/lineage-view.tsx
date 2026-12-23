@@ -1,14 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { columnLineage, type ColumnStep, type ColumnVia } from "@/lib/dbt/columns";
 import { buildLineage, lineageIntro, lineagePath, relatedIds } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
+
+const VIA: Record<ColumnVia, string> = {
+  direct: "passed through",
+  rename: "renamed",
+  expression: "calculated",
+  star: "select *",
+  here: "defined here",
+};
+
+function columnLabel(step: ColumnStep): string {
+  return `${step.label}.${step.column}`;
+}
 
 export function LineageView() {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
   const setSelected = useStrand((s) => s.setSelected);
   const setTab = useStrand((s) => s.setTab);
+  const settings = useStrand((s) => s.settings);
   const [scope, setScope] = useState<"model" | "project">("model");
+  const [column, setColumn] = useState("");
   const focus = selected || project.models[0]?.name || "";
   const graph = useMemo(
     () => buildLineage(project, scope === "model" ? focus : undefined),
@@ -16,6 +31,16 @@ export function LineageView() {
   );
   const path = useMemo(() => (focus ? lineagePath(project, focus) : []), [project, focus]);
   const keep = useMemo(() => (focus ? relatedIds(focus, graph.edges) : new Set<string>()), [focus, graph.edges]);
+  const trace = useMemo(
+    () => (focus ? columnLineage(project, settings, focus, column || null) : null),
+    [project, settings, focus, column],
+  );
+  const columnNodes = useMemo(() => {
+    const ids = new Set<string>();
+    for (const steps of trace?.paths ?? []) for (const step of steps) if (step.id) ids.add(step.id);
+    for (const step of trace?.downstream ?? []) ids.add(step.id);
+    return ids;
+  }, [trace]);
   const byId = useMemo(() => new Map(graph.nodes.map((node) => [node.id, node])), [graph.nodes]);
   const frame = useRef<HTMLDivElement>(null);
   const board = useRef<HTMLDivElement>(null);
@@ -66,6 +91,10 @@ export function LineageView() {
   }, [graph.width, graph.height, graph.nodes.length]);
 
   useEffect(() => {
+    setColumn("");
+  }, [focus]);
+
+  useEffect(() => {
     paint(view);
   }, [view]);
 
@@ -100,7 +129,7 @@ export function LineageView() {
         <div className="min-w-0">
           <h1 className="text-lg font-medium tracking-tight">Lineage</h1>
           <p className="max-w-xl text-sm text-muted">
-            Select a model. This view keeps its full path, from sources through every model it feeds.
+            Select a model, then a column, to follow that field from its source through every rename.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -125,6 +154,22 @@ export function LineageView() {
           <Button variant={scope === "project" ? "primary" : "quiet"} onClick={() => setScope("project")}>
             Whole project
           </Button>
+          <label className="min-w-40">
+            <span className="sr-only">Column</span>
+            <select
+              value={trace?.columns.some((name) => name === column) ? column : ""}
+              onChange={(event) => setColumn(event.target.value)}
+              className={cx(controlClass, "font-mono")}
+              aria-label="Lineage column"
+            >
+              <option value="">All columns</option>
+              {(trace?.columns ?? []).map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
           <Button variant="quiet" onClick={() => setTab("docs")}>
             Document lineage
           </Button>
@@ -142,6 +187,53 @@ export function LineageView() {
         </Button>
         <p className="text-sm text-muted">Drag to pan.</p>
       </div>
+      {column && trace ? (
+        <div className="max-h-52 space-y-3 overflow-auto border-b border-border px-4 py-3">
+          {trace.paths.length === 0 ? <p className="text-sm text-muted">This column is calculated here, with no upstream column named in the SQL.</p> : null}
+          {trace.paths.slice(0, 4).map((steps) => (
+            <ol key={steps.map(columnLabel).join(">")} className="flex flex-wrap items-center gap-1">
+              {steps.map((step, index) => (
+                <li key={`${step.id}.${step.column}.${index}`} className="flex items-center gap-1">
+                  {index > 0 ? <span className="text-sm text-subtle">→</span> : null}
+                  {step.kind === "model" ? (
+                    <button
+                      type="button"
+                      onClick={() => setSelected(step.id)}
+                      className={cx(
+                        "h-9 max-w-72 truncate rounded-sm border px-2 font-mono text-sm",
+                        step.id === focus ? "border-accent bg-surface-2 text-fg" : "border-border text-muted hover:text-fg",
+                      )}
+                      title={step.via === "here" ? undefined : `${VIA[step.via]}${step.expression ? `: ${step.expression}` : ""}`}
+                    >
+                      {columnLabel(step)}
+                    </button>
+                  ) : (
+                    <span className="inline-flex h-9 items-center font-mono text-sm text-subtle">{columnLabel(step)}</span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          ))}
+          {trace.downstream.length ? (
+            <div className="text-sm text-muted">
+              Continues into{" "}
+              {trace.downstream.map((step, index) => (
+                <button
+                  key={`${step.id}.${step.column}`}
+                  type="button"
+                  onClick={() => setSelected(step.id)}
+                  className="font-mono text-fg underline-offset-4 hover:underline"
+                  title={`${VIA[step.via]}${step.expression ? `: ${step.expression}` : ""}`}
+                >
+                  {columnLabel(step)}
+                  {index < trace.downstream.length - 1 ? ", " : ""}
+                </button>
+              ))}
+              .
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <div
         ref={frame}
         className="relative h-[52dvh] min-h-64 overflow-hidden bg-bg md:h-auto md:min-h-0 md:flex-1"
@@ -186,6 +278,7 @@ export function LineageView() {
                 const to = byId.get(edge.to);
                 if (!from || !to) return null;
                 const active = keep.has(edge.from) && keep.has(edge.to);
+                const onColumn = !column || (columnNodes.has(edge.from) && columnNodes.has(edge.to));
                 const x1 = from.x + 188;
                 const y1 = from.y + 28;
                 const x2 = to.x;
@@ -198,7 +291,7 @@ export function LineageView() {
                     fill="none"
                     stroke="currentColor"
                     strokeWidth={active ? 1.6 : 1}
-                    className={active ? "text-line" : "text-border"}
+                    className={active && onColumn ? "text-line" : "text-border"}
                   />
                 );
               })}
@@ -210,7 +303,7 @@ export function LineageView() {
             ))}
             {graph.nodes.map((node) => {
               const active = node.id === focus;
-              const dim = scope === "project" && focus ? !keep.has(node.id) : false;
+              const dim = column ? !columnNodes.has(node.id) : scope === "project" && focus ? !keep.has(node.id) : false;
               return (
                 <button
                   key={node.id}
