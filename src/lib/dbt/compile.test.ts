@@ -307,7 +307,7 @@ select {{ rel.render() }} as built, {{ load_relation(src).schema }} as src_schem
   assert.match(compiled.sql, /northline/);
   assert.match(compiled.sql, /order_id/);
   assert.match(compiled.sql, /business_key/);
-  assert.ok(compiled.warnings.some((warning) => warning.includes("declared on orders")));
+  assert.ok(compiled.warnings.some((warning) => warning.includes("columns declared") && warning.includes("orders")));
   const missing = compiled.warnings.find((warning) => warning.includes("unknown name"));
   assert.ok(missing);
   assert.match(missing, /^\{\{ missing_name \}\} — /);

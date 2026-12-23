@@ -4,9 +4,10 @@ import { compileModel, isReadOnlyProject } from "@/lib/dbt/compile";
 import { lineageIntro } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
 import { CompileNotes } from "./compile-view";
+import type { Inspect } from "./resource-view";
 import { Button, controlClass, cx, useCopy } from "./ui";
 
-export function DocsView() {
+export function DocsView({ onInspect }: { onInspect?: (item: Inspect | null) => void }) {
   const project = useStrand((s) => s.project);
   const settings = useStrand((s) => s.settings);
   const selected = useStrand((s) => s.selected);
@@ -220,7 +221,7 @@ export function DocsView() {
       {doc.warnings.length ? (
         <>
           <h2 className="mt-8 text-lg font-medium tracking-tight">Compile notes</h2>
-          <CompileNotes warnings={doc.warnings} />
+          <CompileNotes warnings={doc.warnings} onInspect={onInspect} />
         </>
       ) : null}
 

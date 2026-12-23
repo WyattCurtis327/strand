@@ -529,7 +529,7 @@ function jinjaNotes(sql: string, project: Project): { title: string; code: strin
       notes.push({
         title: word || "statement",
         code: `{% ${shorten(tok.text, 120)} %}`,
-        note: "Jinja statement. Strand runs the subset it knows and warns on the rest.",
+        note: "This block stays in the compiled SQL.",
       });
       continue;
     }
@@ -548,7 +548,7 @@ function jinjaNotes(sql: string, project: Project): { title: string; code: strin
       const note = ref[2]
         ? ref[1] === project.name
           ? `Same project, so this resolves like ref('${ref[2]}').`
-          : `Another dbt project. Strand renders ${ref[1]}.${ref[2]} and does not load that model.`
+          : `Reads ${ref[2]} from the ${ref[1]} project.`
         : `Becomes the compiled relation for ${ref[1]}.`;
       notes.push({ title: "ref", code, note });
       continue;
@@ -603,7 +603,7 @@ function jinjaNotes(sql: string, project: Project): { title: string; code: strin
     notes.push({
       title: "expression",
       code,
-      note: "Jinja expression. Strand evaluates the calls it knows.",
+      note: "A value computed in Jinja.",
     });
   }
   return notes;

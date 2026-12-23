@@ -1056,6 +1056,42 @@ function applyConfig(ctx: Ctx, named: Record<string, Val>) {
   }
 }
 
+function mention(kind: "model" | "source" | "macro" | "doc", id: string): string {
+  return `[[${kind}:${id}]]`;
+}
+
+function mentionValue(ctx: Ctx, value: Val): string {
+  if (value.t === "relation") {
+    const id = value.identifier;
+    if (id && ctx.models.has(id)) return mention("model", id);
+    const source = ctx.sources.find((item) => item.table === id || item.identifier === id);
+    if (source) return mention("source", `${source.source}.${source.table}`);
+    return id || "a relation";
+  }
+  if (value.t === "str") return value.v ? `'${value.v}'` : "";
+  if (value.t === "num" || value.t === "bool") return valText(value);
+  if (value.t === "list") return value.v.map((item) => mentionValue(ctx, item)).filter(Boolean).join(", ");
+  if (value.t === "null" || value.t === "error") return "";
+  const text = valText(value).replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > 80 ? `${text.slice(0, 77)}…` : text;
+}
+
+function callDescription(ctx: Ctx, name: string, args: { pos: Val[]; named: Record<string, Val> }): string {
+  const short = name.split(".").pop() || name;
+  const bits = [
+    ...args.pos.map((value) => mentionValue(ctx, value)),
+    ...Object.entries(args.named).map(([key, value]) => {
+      const shown = mentionValue(ctx, value);
+      return shown ? `${key}=${shown}` : "";
+    }),
+  ].filter(Boolean);
+  const macro = mention("macro", short);
+  if (!bits.length) return `Calls ${macro}.`;
+  if (bits.length === 1 && bits[0].startsWith("[[")) return `Calls ${macro} on ${bits[0]}.`;
+  return `Calls ${macro} with ${bits.join(", ")}.`;
+}
+
 function note(ctx: Ctx, message: string, jinja?: string) {
   const source = (jinja ?? ctx.noteJinja).replace(/\s+/g, " ").trim();
   const line = source ? `${source} — ${message}` : message;
@@ -1123,7 +1159,7 @@ function bindMacroArg(param: MacroDef["params"][number], args: { pos: Val[]; nam
 
 function expandMacro(macro: MacroDef, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
   if (ctx.macroDepth > 12) {
-    warnOnce(ctx, `${macro.name}() nested too deeply, so the call is left in place.`);
+    warnOnce(ctx, `${mention("macro", macro.name)} calls itself too many times, so this call is left as written.`);
     return { t: "sql", v: renderCall(macro.name, args) };
   }
   const scope: Scope = { ...ctx.scope };
@@ -1273,12 +1309,12 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const local = !pkg || pkg === ctx.projectName;
     if (!local) {
       ctx.packageRefs.push({ package: pkg, model });
-      warnOnce(ctx, `ref('${pkg}', '${model}') points at another dbt project, so that model is not loaded here.`);
+      warnOnce(ctx, `${mention("model", model)} comes from ${pkg}, which is not part of this project.`);
       return { t: "sql", v: renderExternal(ctx.settings.dialect, pkg, model) };
     }
     ctx.refs.add(model);
     const known = ctx.models.get(model);
-    if (!known) warnOnce(ctx, `ref('${model}') is not in this project.`);
+    if (!known) warnOnce(ctx, `${mention("model", model)} is not in this project.`);
     const schema = known?.schema || ctx.settings.schema;
     const database = known?.database || ctx.settings.database;
     const ident = known?.alias || model;
@@ -1290,7 +1326,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!source || !table) throw new ParseError("source() needs a source and a table");
     ctx.sourceRefs.push({ source, table });
     const found = ctx.sources.find((s) => s.source === source && s.table === table);
-    if (!found) warnOnce(ctx, `source('${source}', '${table}') is not declared.`);
+    if (!found) warnOnce(ctx, `${mention("source", `${source}.${table}`)} is not declared.`);
     const database = found?.database || ctx.settings.database;
     const schema = found?.schema || source;
     const ident = found?.identifier || found?.table || table;
@@ -1302,7 +1338,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!key) throw new ParseError("var() needs a name");
     if (key in ctx.vars) return { t: "str", v: ctx.vars[key] };
     if (args.pos[1]) return args.pos[1];
-    warnOnce(ctx, `var('${key}') is unset and has no default.`);
+    warnOnce(ctx, `var('${key}') has no value and no default.`);
     return { t: "str", v: "" };
   }
   if (fn === "is_incremental") return { t: "bool", v: ctx.settings.incremental };
@@ -1312,7 +1348,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const found = (ctx.settings.env ?? []).find((row) => row.key === key && row.value !== "");
     if (found) return { t: "str", v: found.value };
     if (args.pos[1]) return args.pos[1];
-    warnOnce(ctx, `env_var('${key}') is not set in Strand. Using ${key}.`);
+    warnOnce(ctx, `env_var('${key}') is not set, so ${key} is used.`);
     return { t: "str", v: key };
   }
   if (fn === "doc") {
@@ -1320,7 +1356,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     if (!key) throw new ParseError("doc() needs a name");
     const text = ctx.docs.get(key);
     if (text == null) {
-      warnOnce(ctx, `doc('${key}') was not found.`);
+      warnOnce(ctx, `${mention("doc", key)} has no text in this project.`);
       return { t: "str", v: "" };
     }
     return { t: "str", v: text };
@@ -1329,23 +1365,30 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const arg = args.pos[0] ?? args.named.relation;
     const declared = declaredColumns(ctx, arg);
     if (declared) {
-      warnOnce(
-        ctx,
-        `adapter.get_columns_in_relation() has no warehouse. Using ${declared.names.length} columns declared on ${declared.label}.`,
+      const sourceHit = ctx.sources.find(
+        (item) => item.table === declared.label || item.identifier === declared.label || `${item.source}.${item.table}` === declared.label,
       );
+      const where = declared.label.includes(".")
+        ? mention("source", declared.label)
+        : ctx.models.has(declared.label)
+          ? mention("model", declared.label)
+          : sourceHit
+            ? mention("source", `${sourceHit.source}.${sourceHit.table}`)
+            : declared.label;
+      warnOnce(ctx, `Uses the ${declared.names.length} columns declared on ${where}.`);
       return columnObjects(declared.names);
     }
-    warnOnce(ctx, "adapter.get_columns_in_relation() has no warehouse, and no columns are declared, so the list is empty.");
+    warnOnce(ctx, "No columns are declared for this relation, so none are listed.");
     return { t: "list", v: [] };
   }
   if (fn === "api.relation.create" || fn === "adapter.relation.create") return relationFromArgs(ctx, args);
   if (fn === "adapter.get_relation" || fn === "load_relation") {
     const passed = args.pos[0];
     if (passed?.t === "relation" && !args.named.identifier && !args.named.schema && !args.named.database) {
-      warnOnce(ctx, `${name}() is not checked against the warehouse. Using the relation as declared.`);
+      warnOnce(ctx, `${name}() uses the relation as declared.`);
       return passed;
     }
-    warnOnce(ctx, `${name}() is not checked against the warehouse. Using the name as declared.`);
+    warnOnce(ctx, `${name}() uses the name as declared.`);
     return relationFromArgs(ctx, args);
   }
   if (fn === "adapter.quote") {
@@ -1363,7 +1406,6 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
   if (fn === "namespace") return mapVal(Object.entries(args.named));
   if (fn === "run_started_at.strftime" || fn.endsWith(".strftime")) {
     const format = valText(args.pos[0] ?? { t: "str", v: "%Y-%m-%d %H:%M:%S" });
-    warnOnce(ctx, "run_started_at is dbt's run clock. Strand uses 2026-01-01 00:00:00.");
     return { t: "str", v: strftime(format) };
   }
   if (fn === "dbt_utils.generate_surrogate_key" || fn === "dbt_utils.surrogate_key") {
@@ -1378,7 +1420,7 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
   if (method) return method;
   const macro = findMacro(name, ctx);
   if (macro) return expandMacro(macro, args, ctx);
-  warnOnce(ctx, `${name}() is a project macro, so Strand leaves the call in place.`);
+  warnOnce(ctx, callDescription(ctx, name, args));
   return { t: "sql", v: renderCall(name, args) };
 }
 
@@ -1394,11 +1436,9 @@ function resolvePath(parts: string[], ctx: Ctx): Val {
     if (n === "config") return configMap(ctx);
     if (n === "graph") return graphMap(ctx);
     if (n === "invocation_id") {
-      warnOnce(ctx, "invocation_id is assigned when dbt runs. Strand uses strand.");
       return { t: "str", v: "strand" };
     }
     if (n === "run_started_at") {
-      warnOnce(ctx, "run_started_at is dbt's run clock. Strand uses 2026-01-01 00:00:00.");
       return { t: "str", v: "2026-01-01 00:00:00.000000" };
     }
     if (n in ctx.scope) return ctx.scope[n];
@@ -1499,7 +1539,7 @@ function renderUntil(st: St, toks: Tok[], ctx: Ctx, stop: Set<string>): string {
         st.i++;
         continue;
       }
-      note(ctx, `Strand does not run {% ${w} %}.`, `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
+      note(ctx, `Leaves this {% ${w} %} block in the SQL.`, `{% ${tok.text.replace(/\s+/g, " ").trim()} %}`);
       st.i++;
       continue;
     }

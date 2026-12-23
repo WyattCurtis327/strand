@@ -201,9 +201,9 @@ export function StrandApp() {
       />
       <main className="min-h-0 min-w-0 overflow-auto md:col-start-2 md:row-start-2">
           {inspect ? <ResourceView item={inspect} /> : null}
-          {!inspect && tab === "compile" ? <CompileView /> : null}
+          {!inspect && tab === "compile" ? <CompileView onInspect={setInspect} /> : null}
           {!inspect && tab === "lineage" ? <LineageView /> : null}
-          {!inspect && tab === "docs" ? <DocsView /> : null}
+          {!inspect && tab === "docs" ? <DocsView onInspect={setInspect} /> : null}
         </main>
     </div>
   );
