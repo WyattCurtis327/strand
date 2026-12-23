@@ -15,6 +15,9 @@ export type SourceDef = {
   schema: string;
   description: string;
   identifier?: string;
+  columns?: { name: string; description: string }[];
+  loadedAt?: string;
+  freshness?: string;
 };
 
 export type ModelDef = {

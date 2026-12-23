@@ -57,12 +57,19 @@ models:
         path: "warehouse/models/sources.yml",
         text: `sources:
   - name: erp
+    description: Operational system.
     database: northline
     schema: bronze
+    loaded_at_field: _loaded_at
+    freshness:
+      warn_after: {count: 12, period: hour}
     tables:
       - name: orders
         identifier: raw_orders
         description: Order headers
+        columns:
+          - name: order_id
+            description: Primary key.
 `,
       },
       {
@@ -108,6 +115,10 @@ models:
   assert.equal(extra?.database, "bronze_cat");
   assert.equal(loaded.project.sources[0]?.table, "orders");
   assert.equal(loaded.project.sources[0]?.identifier, "raw_orders");
+  assert.equal(loaded.project.sources[0]?.description, "Order headers");
+  assert.equal(loaded.project.sources[0]?.loadedAt, "_loaded_at");
+  assert.equal(loaded.project.sources[0]?.freshness, "warn after 12 hours");
+  assert.equal(loaded.project.sources[0]?.columns?.[0]?.description, "Primary key.");
   assert.ok(loaded.project.models.every((model) => !model.sql.includes("select 9")));
 
   const compiled = compileModel("stg_orders", loaded.project, {

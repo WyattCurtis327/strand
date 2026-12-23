@@ -43,7 +43,7 @@ export type ModelDoc = {
   narrative: string;
   blocks: BlockDoc[];
   ctes: string[];
-  upstream: { id: string; label: string; kind: "model" | "source" | "package" }[];
+  upstream: { id: string; label: string; kind: "model" | "source" | "package"; detail?: string }[];
   downstream: string[];
   incremental: string | null;
   checks: string[];
@@ -468,6 +468,24 @@ function jinjaWord(text: string): string {
   return (text.split(/\s+/)[0] ?? "").toLowerCase();
 }
 
+function sourceNote(source: Project["sources"][number]): string {
+  const physical = source.identifier && source.identifier !== source.table ? ` Physical table ${source.identifier}.` : "";
+  const where = `Reads ${source.database}.${source.schema}.${source.identifier || source.table}.${physical}`;
+  const parts = [where];
+  if (source.description) parts.push(source.description);
+  if (source.loadedAt) parts.push(`Loaded at ${source.loadedAt}.`);
+  if (source.freshness) parts.push(`${source.freshness.charAt(0).toUpperCase()}${source.freshness.slice(1)}.`);
+  const described = (source.columns ?? []).filter((column) => column.description.trim());
+  if (described.length) {
+    const shown = described
+      .slice(0, 4)
+      .map((column) => `${column.name}: ${column.description}`)
+      .join(" ");
+    parts.push(described.length > 4 ? `${shown} ${described.length - 4} more columns.` : shown);
+  }
+  return parts.join(" ");
+}
+
 function jinjaNotes(sql: string, project: Project): { title: string; code: string; note: string }[] {
   const notes: { title: string; code: string; note: string }[] = [];
   for (const tok of jinjaTokens(sql)) {
@@ -537,10 +555,11 @@ function jinjaNotes(sql: string, project: Project): { title: string; code: strin
     }
     const source = /^source\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i.exec(compact);
     if (source) {
+      const found = project.sources.find((item) => item.source === source[1] && item.table === source[2]);
       notes.push({
         title: "source",
         code,
-        note: `Becomes the database and schema declared for ${source[1]}.${source[2]}.`,
+        note: found ? sourceNote(found) : `Becomes the database and schema declared for ${source[1]}.${source[2]}.`,
       });
       continue;
     }
@@ -661,11 +680,15 @@ export function documentModel(
   }
   const upstream = [
     ...compiled.refs.map((ref) => ({ id: ref, label: ref, kind: "model" as const })),
-    ...compiled.sources.map((s) => ({
-      id: `${s.source}.${s.table}`,
-      label: `${s.source}.${s.table}`,
-      kind: "source" as const,
-    })),
+    ...compiled.sources.map((s) => {
+      const found = project.sources.find((item) => item.source === s.source && item.table === s.table);
+      return {
+        id: `${s.source}.${s.table}`,
+        label: `${s.source}.${s.table}`,
+        kind: "source" as const,
+        ...(found ? { detail: sourceNote(found) } : {}),
+      };
+    }),
     ...compiled.packages.map((item) => ({
       id: `${item.package}.${item.model}`,
       label: `${item.package}.${item.model}`,
@@ -811,7 +834,7 @@ export function toMarkdown(doc: ModelDoc, compiledSql: string): string {
   lines.push("");
   lines.push("## Lineage");
   lines.push("");
-  lines.push(doc.upstream.length ? `- Reads: ${doc.upstream.map((u) => u.label).join(", ")}` : "- Reads: none");
+  lines.push(doc.upstream.length ? `- Reads: ${doc.upstream.map((u) => (u.detail ? `${u.label} (${u.detail})` : u.label)).join(", ")}` : "- Reads: none");
   lines.push(doc.downstream.length ? `- Feeds: ${doc.downstream.join(", ")}` : "- Feeds: nothing in this project");
   lines.push("");
   if (doc.path.length) {

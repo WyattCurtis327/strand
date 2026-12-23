@@ -57,6 +57,7 @@ export function Rail({
   const [showModels, setShowModels] = useState(true);
   const [showSources, setShowSources] = useState(false);
   const [showVars, setShowVars] = useState(false);
+  const [openSource, setOpenSource] = useState<string | null>(null);
 
   function choose(name: string) {
     setSelected(name);
@@ -353,25 +354,66 @@ export function Rail({
           </div>
         </PaneSection>
         <PaneSection title="Sources" count={project.sources.length} open={showSources} onToggle={() => setShowSources((value) => !value)}>
-          <div className="max-h-64 overflow-auto px-3 pb-3">
+          <div className="max-h-96 overflow-auto px-3 pb-3">
             <ul>
-              {project.sources.map((source) => (
-                <li key={`${source.source}.${source.table}`} className="flex items-center justify-between gap-2 px-2 py-1">
-                  <span className="min-w-0">
-                    <span className="block truncate font-mono text-sm text-fg">
-                      {source.source}.{source.table}
-                    </span>
-                    <span className="block truncate text-sm text-subtle">
-                      {source.database}.{source.schema}
-                    </span>
-                  </span>
-                  {!readOnly ? (
-                    <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
-                      Remove
-                    </Button>
-                  ) : null}
-                </li>
-              ))}
+              {project.sources.map((source) => {
+                const key = `${source.source}.${source.table}`;
+                const open = openSource === key;
+                const described = (source.columns ?? []).filter((column) => column.description.trim());
+                return (
+                  <li key={key} className="border-b border-border last:border-b-0">
+                    <div className="flex items-start gap-2">
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        onClick={() => setOpenSource(open ? null : key)}
+                        className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left"
+                      >
+                        <ChevronRight
+                          aria-hidden
+                          className={cx("mt-0.5 size-4 shrink-0 text-subtle transition-transform", open && "rotate-90")}
+                          strokeWidth={1.75}
+                        />
+                        <span className="min-w-0">
+                          <span className="block truncate font-mono text-sm text-fg">{key}</span>
+                          <span className="block truncate text-sm text-subtle">
+                            {source.database}.{source.schema}
+                            {source.identifier ? `.${source.identifier}` : ""}
+                          </span>
+                          {!open && source.description ? (
+                            <span className="mt-1 block text-pretty text-sm leading-relaxed text-muted">{source.description}</span>
+                          ) : null}
+                        </span>
+                      </button>
+                      {!readOnly ? (
+                        <Button variant="ghost" onClick={() => removeSource(source.source, source.table)} aria-label={`Remove ${source.table}`}>
+                          Remove
+                        </Button>
+                      ) : null}
+                    </div>
+                    {open ? (
+                      <div className="space-y-2 px-8 pb-3">
+                        {source.description ? <p className="text-pretty text-sm leading-relaxed text-muted">{source.description}</p> : null}
+                        {source.loadedAt ? <p className="text-sm text-subtle">Loaded at {source.loadedAt}.</p> : null}
+                        {source.freshness ? <p className="text-sm text-subtle">{source.freshness}.</p> : null}
+                        {described.length ? (
+                          <ul className="space-y-1">
+                            {described.map((column) => (
+                              <li key={column.name} className="text-sm">
+                                <span className="font-mono text-fg">{column.name}</span>
+                                <span className="text-muted"> {column.description}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        {!source.description && !source.loadedAt && !source.freshness && !described.length ? (
+                          <p className="text-sm text-subtle">No description in the source YAML.</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
             {!readOnly ? (
               <form

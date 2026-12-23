@@ -149,6 +149,29 @@ type YamlModel = {
   database?: string;
 };
 
+function columnDocs(value: unknown): { name: string; description: string }[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((column) => {
+    const row = asRecord(column);
+    if (!row || typeof row.name !== "string") return [];
+    return [{ name: row.name, description: typeof row.description === "string" ? row.description.trim() : "" }];
+  });
+}
+
+function freshnessText(block: Record<string, unknown> | null): string | undefined {
+  const freshness = asRecord(block?.freshness);
+  if (!freshness) return undefined;
+  const phrase = (key: string, label: string) => {
+    const row = asRecord(freshness[key]);
+    if (!row || typeof row.count !== "number" || typeof row.period !== "string" || !row.period.trim()) return "";
+    const count = row.count;
+    const period = row.period.trim();
+    return `${label} after ${count} ${period}${count === 1 ? "" : "s"}`;
+  };
+  const parts = [phrase("warn_after", "warn"), phrase("error_after", "error")].filter(Boolean);
+  return parts.length ? parts.join(", ") : undefined;
+}
+
 function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<string, YamlModel> } {
   const sources: SourceDef[] = [];
   const models = new Map<string, YamlModel>();
@@ -161,6 +184,9 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
         if (!block || typeof block.name !== "string") continue;
         const database = typeof block.database === "string" ? block.database : "";
         const schema = typeof block.schema === "string" ? block.schema : block.name;
+        const sourceDescription = typeof block.description === "string" ? block.description.trim() : "";
+        const sourceFreshness = freshnessText(block);
+        const sourceLoaded = typeof block.loaded_at_field === "string" ? block.loaded_at_field.trim() : "";
         const tables = Array.isArray(block.tables) ? block.tables : [];
         for (const table of tables) {
           const row = asRecord(table);
@@ -169,13 +195,21 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
             typeof row.identifier === "string" && row.identifier.trim() && row.identifier.trim() !== row.name
               ? row.identifier.trim()
               : undefined;
+          const description = typeof row.description === "string" && row.description.trim() ? row.description.trim() : sourceDescription;
+          const columns = columnDocs(row.columns);
+          const loadedAt =
+            typeof row.loaded_at_field === "string" && row.loaded_at_field.trim() ? row.loaded_at_field.trim() : sourceLoaded;
+          const freshness = freshnessText(row) || sourceFreshness;
           sources.push({
             source: block.name,
             table: row.name,
             database,
             schema,
-            description: typeof row.description === "string" ? row.description.trim() : "",
+            description,
             ...(identifier ? { identifier } : {}),
+            ...(columns.length ? { columns } : {}),
+            ...(loadedAt ? { loadedAt } : {}),
+            ...(freshness ? { freshness } : {}),
           });
         }
       }
@@ -184,13 +218,7 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
       for (const model of root.models) {
         const block = asRecord(model);
         if (!block || typeof block.name !== "string") continue;
-        const columns = Array.isArray(block.columns)
-          ? block.columns.flatMap((column) => {
-              const row = asRecord(column);
-              if (!row || typeof row.name !== "string") return [];
-              return [{ name: row.name, description: typeof row.description === "string" ? row.description.trim() : "" }];
-            })
-          : [];
+        const columns = columnDocs(block.columns);
         const config = asRecord(block.config);
         const schema = plusString(config, "schema") ?? undefined;
         const database = plusString(config, "database") ?? plusString(config, "catalog") ?? undefined;

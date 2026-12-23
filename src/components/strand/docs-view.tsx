@@ -80,8 +80,9 @@ export function DocsView() {
                     {item.label}
                   </button>
                 ) : (
-                  <span className="inline-flex h-11 items-center font-mono text-sm text-muted">{item.label}</span>
+                  <span className="inline-flex min-h-11 items-center font-mono text-sm text-muted">{item.label}</span>
                 )}
+                {item.detail ? <p className="pb-2 text-pretty text-sm leading-relaxed text-subtle">{item.detail}</p> : null}
               </li>
             ))}
           </ul>
