@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { columnLineage, type ColumnStep, type ColumnVia } from "@/lib/dbt/columns";
+import { columnLineage, searchFields, type ColumnStep, type ColumnVia, type FieldMatch } from "@/lib/dbt/columns";
 import { buildLineage, lineageIntro, lineagePath, relatedIds, type NodeStyle } from "@/lib/dbt/lineage";
 import { useStrand } from "@/lib/dbt/store";
 import { Button, controlClass, cx } from "./ui";
@@ -10,6 +10,9 @@ const VIA: Record<ColumnVia, string> = {
   expression: "calculated",
   star: "select *",
   here: "defined here",
+  join: "used in the join",
+  filter: "used in the filter",
+  group: "used in the group",
 };
 
 const VIA_STROKE: Record<ColumnVia, string> = {
@@ -18,6 +21,9 @@ const VIA_STROKE: Record<ColumnVia, string> = {
   expression: "var(--color-calc)",
   star: "var(--color-star)",
   here: "var(--color-subtle)",
+  join: "var(--color-use)",
+  filter: "var(--color-use)",
+  group: "var(--color-use)",
 };
 
 function viaLabel(step: ColumnStep): string {
@@ -26,6 +32,9 @@ function viaLabel(step: ColumnStep): string {
   if (step.from && step.via === "rename") return `renamed from ${step.from}`;
   if (step.from && step.via === "expression") return `calculated from ${step.from}`;
   if (step.from && step.via === "star") return `carried from ${step.from}`;
+  if (step.via === "join") return step.from ? `used in the join, from ${step.from}` : "used in the join";
+  if (step.via === "filter") return step.from ? `used in the filter, from ${step.from}` : "used in the filter";
+  if (step.via === "group") return step.from ? `used in the group, from ${step.from}` : "used in the group";
   return VIA[step.via];
 }
 
@@ -46,6 +55,7 @@ export function LineageView() {
     return "full";
   });
   const [column, setColumn] = useState("");
+  const [fieldQuery, setFieldQuery] = useState("");
   const [pathIndex, setPathIndex] = useState(0);
   const columnLock = useRef(false);
   const focus = selected || project.models[0]?.name || "";
@@ -171,6 +181,14 @@ export function LineageView() {
     for (const step of trace?.downstream ?? []) if (step.id === id && !names.includes(step.column)) names.push(step.column);
     return names;
   };
+  const fieldHits = useMemo(() => searchFields(project, fieldQuery), [project, fieldQuery]);
+  function openField(hit: FieldMatch) {
+    columnLock.current = true;
+    setColumn(hit.column);
+    setPathIndex(0);
+    setFieldQuery("");
+    setSelected(hit.model);
+  }
   function openColumn(step: ColumnStep) {
     columnLock.current = true;
     setColumn(step.column);
@@ -228,6 +246,16 @@ export function LineageView() {
               ))}
             </select>
           </label>
+          <label className="min-w-40">
+            <span className="sr-only">Find a field</span>
+            <input
+              value={fieldQuery}
+              onChange={(event) => setFieldQuery(event.target.value)}
+              placeholder="Find a field"
+              className={cx(controlClass, "font-mono")}
+              aria-label="Find a field"
+            />
+          </label>
           <Button variant="quiet" onClick={() => setTab("docs")}>
             Document lineage
           </Button>
@@ -262,15 +290,37 @@ export function LineageView() {
         <p className="text-sm text-muted">Drag to pan.</p>
         {column ? (
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-subtle">
-            {(["direct", "rename", "expression", "star"] as ColumnVia[]).map((via) => (
+            {(["direct", "rename", "expression", "star", "join"] as ColumnVia[]).map((via) => (
               <span key={via} className="inline-flex items-center gap-1.5">
                 <span aria-hidden className="h-0.5 w-4 rounded-full" style={{ background: VIA_STROKE[via] }} />
-                {VIA[via]}
+                {via === "join" ? "used, not selected" : VIA[via]}
               </span>
             ))}
           </p>
         ) : null}
       </div>
+      {fieldQuery.trim().length >= 2 ? (
+        <div className="max-h-52 overflow-auto border-b border-border">
+          {fieldHits.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-muted">No field matches {fieldQuery.trim()}.</p>
+          ) : (
+            <ul>
+              {fieldHits.map((hit) => (
+                <li key={`${hit.model}.${hit.column}`}>
+                  <button type="button" onClick={() => openField(hit)} className="flex w-full flex-col px-4 py-2 text-left hover:bg-surface-2">
+                    <span className="font-mono text-sm text-fg">{hit.column}</span>
+                    <span className="text-sm text-subtle">
+                      {hit.model}
+                      {hit.from ? ` · from ${hit.from}` : ""}
+                    </span>
+                    {hit.description ? <span className="line-clamp-2 text-sm text-muted">{hit.description}</span> : null}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <div
         ref={frame}
@@ -330,6 +380,7 @@ export function LineageView() {
                     fill="none"
                     stroke={via ? VIA_STROKE[via] : "currentColor"}
                     strokeWidth={via ? 2.25 : onColumn ? 1.6 : active ? 1.4 : 1}
+                    strokeDasharray={via === "join" || via === "filter" || via === "group" ? "4 3" : undefined}
                     className={via ? undefined : onColumn || active ? "text-line" : "text-border"}
                   />
                 );
@@ -465,7 +516,7 @@ function ColumnTrail({
   return (
     <ol className="px-4 py-3">
       {steps.map((step, index) => {
-        const showExpr = step.expression && step.via !== "direct" && step.via !== "star" && !(step.via === "here" && !step.expression);
+        const showExpr = step.expression && !["direct", "star", "join", "filter", "group"].includes(step.via) && !(step.via === "here" && !step.expression);
         return (
           <li key={`${step.id}.${step.column}.${index}`} className="relative pb-3 pl-4 last:pb-0">
             {linked && index < steps.length - 1 ? <span aria-hidden className="absolute top-3 bottom-0 left-[5px] w-px bg-border" /> : null}
@@ -486,6 +537,8 @@ function ColumnTrail({
               </p>
             )}
             <p className="text-sm" style={{ color: VIA_STROKE[step.kind === "source" ? "direct" : step.via] }}>{viaLabel(step)}</p>
+            {step.description ? <p className="line-clamp-3 text-sm leading-relaxed text-muted">{step.description}</p> : null}
+            {step.note ? <p className="text-sm leading-relaxed text-subtle">{step.note}</p> : null}
             {showExpr ? <pre className="mt-1 max-h-24 overflow-auto font-mono text-sm leading-relaxed whitespace-pre-wrap text-subtle">{step.expression}</pre> : null}
           </li>
         );

@@ -1,6 +1,6 @@
 import { compileModel, extractConfig, type ColumnEdge, type CompileSettings, type Project } from "./compile.ts";
 
-export type ColumnVia = "direct" | "rename" | "expression" | "star" | "here";
+export type ColumnVia = "direct" | "rename" | "expression" | "star" | "here" | "join" | "filter" | "group";
 
 export type ColumnStep = {
   id: string;
@@ -11,6 +11,17 @@ export type ColumnStep = {
   expression: string;
   via: ColumnVia;
   kind: "model" | "source" | "package";
+  /** Set when the trail cannot go further, or when a select * is only a guess. */
+  note?: string;
+  /** Column description from YAML. Passthrough and rename inherit it. A calculation does not. */
+  description?: string;
+};
+
+export type FieldMatch = {
+  model: string;
+  column: string;
+  from: string;
+  description: string;
 };
 
 export type ColumnTrace = {
@@ -190,6 +201,68 @@ function refsIn(expression: string, aliases: Set<string>): ColRef[] {
   return refs;
 }
 
+function clauseUses(sql: string, aliases: Set<string>): { kind: "join" | "filter" | "group"; refs: ColRef[] }[] {
+  const uses: { kind: "join" | "filter" | "group"; refs: ColRef[] }[] = [];
+  let paren = 0;
+  let quote: "'" | '"' | "`" | null = null;
+  const take = (at: number, kind: "join" | "filter" | "group", len: number) => {
+    let depth = 0;
+    let q: "'" | '"' | "`" | null = null;
+    let j = at + len;
+    for (; j < sql.length; j += 1) {
+      const c = sql[j];
+      if (q) {
+        if (c === q) q = null;
+        continue;
+      }
+      if (c === "'" || c === '"' || c === "`") {
+        q = c;
+        continue;
+      }
+      if (c === "(") depth += 1;
+      else if (c === ")") depth = Math.max(0, depth - 1);
+      else if (
+        depth === 0 &&
+        (kw(sql, j, "where") ||
+          kw(sql, j, "group") ||
+          kw(sql, j, "order") ||
+          kw(sql, j, "limit") ||
+          kw(sql, j, "having") ||
+          kw(sql, j, "qualify") ||
+          kw(sql, j, "union") ||
+          kw(sql, j, "join") ||
+          kw(sql, j, "from") ||
+          kw(sql, j, "select") ||
+          kw(sql, j, "window"))
+      ) {
+        break;
+      }
+    }
+    const refs = refsIn(sql.slice(at + len, j), aliases);
+    if (refs.length) uses.push({ kind, refs });
+    return j;
+  };
+  for (let i = 0; i < sql.length; i += 1) {
+    const c = sql[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      quote = c;
+      continue;
+    }
+    if (c === "(") paren += 1;
+    else if (c === ")") paren = Math.max(0, paren - 1);
+    else if (paren === 0 && kw(sql, i, "on")) i = take(i, "join", 2) - 1;
+    else if (paren === 0 && kw(sql, i, "where")) i = take(i, "filter", 5) - 1;
+    else if (paren === 0 && kw(sql, i, "having")) i = take(i, "filter", 6) - 1;
+    else if (paren === 0 && kw(sql, i, "qualify")) i = take(i, "filter", 7) - 1;
+    else if (paren === 0 && kw(sql, i, "group")) i = take(i, "group", 5) - 1;
+  }
+  return uses;
+}
+
 function readAlias(sql: string, i: number, fallback: string): { alias: string; i: number } {
   let at = skipSpace(sql, i);
   let explicit = false;
@@ -347,7 +420,7 @@ function same(a: string, b: string): boolean {
 }
 
 function stronger(a: ColumnVia, b: ColumnVia): ColumnVia {
-  const rank: Record<ColumnVia, number> = { here: 0, star: 1, direct: 2, rename: 3, expression: 4 };
+  const rank: Record<ColumnVia, number> = { here: 0, star: 1, join: 2, filter: 2, group: 2, direct: 3, rename: 4, expression: 5 };
   return rank[a] >= rank[b] ? a : b;
 }
 
@@ -360,7 +433,7 @@ function viaOf(output: Output, ref: ColRef | null): ColumnVia {
   return "expression";
 }
 
-type Hit = { id: string; label: string; kind: ColumnStep["kind"]; column: string; expression: string; via: ColumnVia };
+type Hit = { id: string; label: string; kind: ColumnStep["kind"]; column: string; expression: string; via: ColumnVia; note?: string };
 type NodeRef = { id: string; label: string; kind: ColumnStep["kind"] };
 
 type ResolveCtx = {
@@ -442,6 +515,58 @@ function columnsOfModel(name: string, project: Project, ctx: ResolveCtx, stack: 
   return list;
 }
 
+const STAR_NOTE = "select * has no column list, so this field is only a guess.";
+
+function stopHit(relation: string, column: string): Hit {
+  return {
+    id: "",
+    label: relation,
+    kind: "model",
+    column,
+    expression: "",
+    via: "here",
+    note: `${relation} is written as a table name, not ref() or source(), so the trail stops.`,
+  };
+}
+
+function usageHits(
+  sql: string,
+  column: string,
+  query: Query,
+  scope: Map<string, string>,
+  project: Project,
+  stack: Set<string>,
+  ctx: ResolveCtx,
+): Hit[] {
+  const aliases = new Set(query.inputs.map((input) => input.alias.toLowerCase()));
+  const wanted = clauseUses(sql, aliases).flatMap((use) =>
+    use.refs.filter((ref) => same(ref.column, column)).map((ref) => ({ ref, kind: use.kind })),
+  );
+  if (!wanted.length) return [];
+  const hits: Hit[] = [];
+  for (const item of wanted) {
+    const inputs = inputsFor(item.ref, query, scope, project, ctx);
+    for (const input of inputs) {
+      const cte = input.sql ?? scope.get(input.relation.toLowerCase()) ?? scope.get(input.alias.toLowerCase());
+      if (cte) {
+        const key = `${input.alias}.${item.ref.column}`;
+        if (stack.has(key)) continue;
+        stack.add(key);
+        const inner = resolveQuery(cte, item.ref.column, scope, project, stack, ctx);
+        if (inner.length) hits.push(...inner.map((hit) => ({ ...hit, via: item.kind })));
+        continue;
+      }
+      const node = nodeFor(input.relation, project, ctx.nodes);
+      if (!node) {
+        if (input.relation) hits.push(stopHit(input.relation, item.ref.column));
+        continue;
+      }
+      hits.push({ ...node, column: item.ref.column, expression: item.ref.column, via: item.kind });
+    }
+  }
+  return hits;
+}
+
 function resolveQuery(body: string, column: string, ctes: Map<string, string>, project: Project, stack: Set<string>, ctx?: ResolveCtx): Hit[] {
   const hits: Hit[] = [];
   for (const part of splitUnions(body)) {
@@ -452,6 +577,13 @@ function resolveQuery(body: string, column: string, ctes: Map<string, string>, p
     const found = query.outputs.find((output) => same(output.name, column) && !output.star);
     const stars = query.outputs.filter((output) => output.star);
     if (!found && !stars.length) {
+      if (ctx) {
+        const used = usageHits(nested.rest, column, query, scope, project, stack, ctx);
+        if (used.length) {
+          hits.push(...used);
+          continue;
+        }
+      }
       const open = query.outputs.length === 0 || query.outputs.some((output) => output.name === "expr");
       if (ctx && open) hits.push(...carriedThrough(query, column, scope, project, stack, ctx));
       continue;
@@ -470,7 +602,8 @@ function resolveQuery(body: string, column: string, ctes: Map<string, string>, p
               continue;
             }
             const node = nodeFor(input.relation, project, ctx?.nodes);
-            if (node) hits.push({ ...node, column, expression: "*", via: "star" });
+            if (node) hits.push({ ...node, column, expression: "*", via: "star", note: STAR_NOTE });
+            else if (input.relation) hits.push(stopHit(input.relation, column));
           }
           continue;
         }
@@ -489,13 +622,16 @@ function resolveQuery(body: string, column: string, ctes: Map<string, string>, p
           }
           const list = columnsOfInput(input, scope, project, ctx, new Set());
           const node = nodeFor(input.relation, project, ctx.nodes);
-          if (!node) continue;
+          if (!node) {
+            if (input.relation) hits.push(stopHit(input.relation, column));
+            continue;
+          }
           if (list?.names.some((name) => same(name, column))) {
             hits.push({ ...node, column, expression: column, via: "direct" });
             continue;
           }
           if (list?.complete) continue;
-          hits.push({ ...node, column, expression: "*", via: "star" });
+          hits.push({ ...node, column, expression: "*", via: "star", note: STAR_NOTE });
         }
       }
       continue;
@@ -527,7 +663,10 @@ function resolveQuery(body: string, column: string, ctes: Map<string, string>, p
           continue;
         }
         const node = nodeFor(input.relation, project, ctx?.nodes);
-        if (!node) continue;
+        if (!node) {
+          if (input.relation) hits.push(stopHit(input.relation, ref.column));
+          continue;
+        }
         hits.push({ ...node, column: ref.column, expression: found.expression, via: viaOf(found, ref) });
       }
     }
@@ -593,9 +732,9 @@ function carriedThrough(
 
 function viaOfHits(hits: { via: ColumnVia }[]): ColumnVia {
   if (!hits.length) return "here";
-  if (hits.length === 1) return hits[0].via;
-  if (hits.every((hit) => hit.via === "direct")) return "direct";
+  if (hits.every((hit) => hit.via === hits[0].via)) return hits[0].via;
   if (hits.every((hit) => hit.via === "direct" || hit.via === "star")) return "star";
+  if (hits.every((hit) => hit.via === "join" || hit.via === "filter" || hit.via === "group")) return "join";
   return "expression";
 }
 
@@ -715,6 +854,97 @@ function recordedLineage(project: Project, model: string, column: string | null)
   return { columns, paths: walk(model, column, new Set()), downstream };
 }
 
+function ownDescription(project: Project, id: string, column: string): string {
+  if (!id || !column) return "";
+  const columns = id.startsWith("source:")
+    ? project.sources.find((item) => `source:${item.source}.${item.table}` === id)?.columns
+    : project.models.find((item) => item.name === id)?.columns;
+  return columns?.find((item) => same(item.name, column))?.description?.trim() ?? "";
+}
+
+function inheritDescriptions(project: Project, paths: ColumnStep[][]) {
+  for (const path of paths) {
+    let carried = "";
+    for (const step of path) {
+      const own = ownDescription(project, step.id, step.column);
+      if (step.via === "expression" || step.via === "join" || step.via === "filter" || step.via === "group") {
+        step.description = own;
+        carried = "";
+        continue;
+      }
+      step.description = own || carried;
+      if (step.description) carried = step.description;
+    }
+  }
+}
+
+function outputFields(sql: string): { column: string; from: string }[] {
+  const plain = sql.replace(/\{%-?[\s\S]*?-?%\}/g, " ").replace(/\{\{-?[\s\S]*?-?\}\}/g, "x");
+  try {
+    return parseQuery(splitCtes(plain).rest).outputs
+      .filter((output) => output.name && output.name !== "expr" && output.name !== "*" && !output.star)
+      .map((output) => ({
+        column: output.name,
+        from: output.refs.length === 1 && !same(output.refs[0].column, output.name) ? output.refs[0].column : "",
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function searchFields(project: Project, query: string): FieldMatch[] {
+  const wanted = query.trim().toLowerCase();
+  if (wanted.length < 2) return [];
+  const hits: FieldMatch[] = [];
+  const seen = new Set<string>();
+  const add = (model: string, column: string, from: string, description: string) => {
+    if (!model || model.startsWith("source:") || model.startsWith("package:")) return;
+    if (!column.toLowerCase().includes(wanted) && !from.toLowerCase().includes(wanted)) return;
+    const key = `${model.toLowerCase()}\0${column.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push({ model, column, from, description });
+  };
+  for (const edge of project.columnEdges ?? []) {
+    add(edge.node, edge.column, edge.parentColumn && !same(edge.parentColumn, edge.column) ? edge.parentColumn : "", ownDescription(project, edge.node, edge.column));
+  }
+  for (const model of project.models) {
+    for (const column of model.columns ?? []) add(model.name, column.name, "", column.description);
+    if (project.columnEdges?.length) continue;
+    for (const field of outputFields(model.sql)) {
+      const described = model.columns?.find((item) => same(item.name, field.column))?.description ?? "";
+      add(model.name, field.column, field.from, described);
+    }
+  }
+  return hits.slice(0, 40);
+}
+
+function addUsageDownstream(project: Project, settings: CompileSettings, model: string, column: string, trace: ColumnTrace) {
+  const have = new Set(trace.downstream.map((step) => `${step.id.toLowerCase()}\0${step.column.toLowerCase()}`));
+  const cache = new Map<string, string>();
+  const ctx: ResolveCtx = { settings, cache, lists: new Map(), nodes: relationIndex(project, settings) };
+  let compiled = 0;
+  const refRe = new RegExp(`ref\\s*\\([\\s\\S]{0,120}?['"]${model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`, "i");
+  for (const item of project.models) {
+    if (compiled >= 12 || trace.downstream.length >= 30) break;
+    if (item.name === model || !refRe.test(item.sql) || !item.sql.toLowerCase().includes(column.toLowerCase())) continue;
+    if (have.has(`${item.name.toLowerCase()}\0${column.toLowerCase()}`)) continue;
+    compiled += 1;
+    const hits = resolveQuery(compiledSql(project, settings, item.name, cache), column, new Map(), project, new Set(), ctx);
+    const via = hits.find((hit) => hit.id === model && same(hit.column, column))?.via;
+    if (via !== "join" && via !== "filter" && via !== "group") continue;
+    trace.downstream.push({
+      id: item.name,
+      label: item.name,
+      column,
+      from: "",
+      expression: "",
+      via,
+      kind: "model",
+    });
+  }
+}
+
 export function columnLineage(project: Project, settings: CompileSettings, model: string, column: string | null): ColumnTrace {
   if (project.columnEdges?.length) {
     const recorded = recordedLineage(project, model, column);
@@ -737,7 +967,11 @@ export function columnLineage(project: Project, settings: CompileSettings, model
         }
       }
     }
-    if (recorded) return recorded;
+    if (recorded) {
+      if (column) addUsageDownstream(project, settings, model, column, recorded);
+      inheritDescriptions(project, recorded.paths);
+      return recorded;
+    }
   }
   const cache = new Map<string, string>();
   const ctx: ResolveCtx = { settings, cache, lists: new Map(), nodes: relationIndex(project, settings) };
@@ -755,9 +989,15 @@ export function columnLineage(project: Project, settings: CompileSettings, model
     const nextGuard = new Set(guard);
     nextGuard.add(key);
     if (id.startsWith("source:") || id.startsWith("package:")) {
-      return [[{ id, label: labelOf(id), column: name, from: "", expression: name, via: "here", kind: id.startsWith("source:") ? "source" : "package" }]];
+      return [[{ id, label: labelOf(id), column: name, from: "", expression: name, via: "here", kind: id.startsWith("source:") ? "source" : "package", description: ownDescription(project, id, name) }]];
     }
-    const hits = resolveQuery(compiledSql(project, settings, id, cache), name, new Map(), project, new Set(), ctx).filter((hit) => hit.id);
+    const sql = compiledSql(project, settings, id, cache);
+    if (/\bdef\s+model\s*\(/.test(sql) && !/\bselect\b/i.test(sql)) {
+      return [[{ id, label: labelOf(id), column: name, from: "", expression: "", via: "here", kind: "model", note: "This is a Python model, so the field trail stops." }]];
+    }
+    const found = resolveQuery(sql, name, new Map(), project, new Set(), ctx);
+    const hits = found.filter((hit) => hit.id);
+    const stop = found.find((hit) => !hit.id && hit.note);
     const via = viaOfHits(hits);
     const expression = hits[0]?.expression ?? "";
     const step: ColumnStep = {
@@ -768,8 +1008,15 @@ export function columnLineage(project: Project, settings: CompileSettings, model
       expression,
       via,
       kind: "model",
+      note: hits.find((hit) => hit.note)?.note,
     };
-    if (!hits.length) return [[step]];
+    if (!hits.length) {
+      if (!stop?.note) return [[step]];
+      return [[
+        { id: "", label: stop.label || "Unknown", column: stop.column, from: "", expression: "", via: "here", kind: "model", note: stop.note },
+        step,
+      ]];
+    }
     const paths = hits.flatMap((hit) => walk(hit.id, hit.column, nextGuard).map((path) => [...path, step]));
     return paths.length ? paths : [[step]];
   };
@@ -803,6 +1050,8 @@ export function columnLineage(project: Project, settings: CompileSettings, model
         if (seenDown.has(key)) continue;
         seenDown.add(key);
         const via = origins.find((origin) => origin.id === id && same(origin.column, name))?.via ?? "expression";
+        const own = ownDescription(project, child, output);
+        const inherited = via === "direct" || via === "rename" || via === "star" ? ownDescription(project, id, name) : "";
         downstream.push({
           id: child,
           label: child,
@@ -811,11 +1060,14 @@ export function columnLineage(project: Project, settings: CompileSettings, model
           expression: origins.find((origin) => origin.id === id)?.expression ?? output,
           via,
           kind: "model",
+          note: origins.find((origin) => origin.note)?.note,
+          description: own || inherited,
         });
-        down(child, output, depth + 1);
+        if (via !== "join" && via !== "filter" && via !== "group") down(child, output, depth + 1);
       }
     }
   };
   down(model, column, 0);
+  inheritDescriptions(project, paths);
   return { columns, paths, downstream };
 }

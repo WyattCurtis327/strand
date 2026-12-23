@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { columnLineage } from "./columns.ts";
+import { columnLineage, searchFields } from "./columns.ts";
 import { DEFAULT_SETTINGS, sampleProject } from "./sample.ts";
 
 test("a model missing from the column_lineage file still uses the SQL path", () => {
@@ -166,4 +166,66 @@ test("downstream ref with a version argument is still followed", () => {
   });
   const trace = columnLineage(project, DEFAULT_SETTINGS, "stg_orders", "status");
   assert.ok(trace.downstream.some((step) => step.id === "orders_v" && step.column === "status"));
+});
+
+test("a column used only in a join or filter is still downstream", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "orders_keyed",
+    description: "",
+    sql: `select order_id
+from {{ ref('stg_orders') }} orders
+join {{ ref('stg_customers') }} customers on orders.customer_id = customers.customer_id
+where orders.status = 'paid'
+`,
+  });
+  const joined = columnLineage(project, DEFAULT_SETTINGS, "stg_orders", "customer_id");
+  assert.equal(joined.downstream.find((step) => step.id === "orders_keyed")?.via, "join");
+  const filtered = columnLineage(project, DEFAULT_SETTINGS, "stg_orders", "status");
+  assert.equal(filtered.downstream.find((step) => step.id === "orders_keyed")?.via, "filter");
+});
+
+test("a rename keeps the upstream description and a calculation does not", () => {
+  const project = sampleProject();
+  const staging = project.models.find((model) => model.name === "stg_orders");
+  assert.ok(staging);
+  staging.columns = [{ name: "status", description: "Order state from the source system." }];
+  const trace = columnLineage(project, DEFAULT_SETTINGS, "fct_order_lines", "order_status");
+  assert.equal(trace.paths[0]?.at(-1)?.description, "Order state from the source system.");
+  const amount = columnLineage(project, DEFAULT_SETTINGS, "int_order_payments", "captured_amount");
+  assert.equal(amount.paths[0]?.at(-1)?.description ?? "", "");
+});
+
+test("the trail says when a star or a raw table cannot be followed", () => {
+  const project = sampleProject();
+  const orders = project.sources.find((source) => source.table === "orders");
+  if (orders) orders.columns = [];
+  project.models.push({
+    name: "raw_passthrough",
+    description: "",
+    sql: "select * from {{ source('erp', 'orders') }}\n",
+  });
+  project.models.push({
+    name: "hardcoded",
+    description: "",
+    sql: "select status from raw_orders\n",
+  });
+  project.models.push({
+    name: "py_orders",
+    description: "",
+    sql: "def model(dbt, session):\n    return session.table('orders')\n",
+  });
+  const star = columnLineage(project, DEFAULT_SETTINGS, "raw_passthrough", "status");
+  assert.match(star.paths[0]?.at(-1)?.note ?? "", /select \*/);
+  const raw = columnLineage(project, DEFAULT_SETTINGS, "hardcoded", "status");
+  assert.match(raw.paths[0]?.[0]?.note ?? "", /table name/);
+  const python = columnLineage(project, DEFAULT_SETTINGS, "py_orders", "status");
+  assert.match(python.paths[0]?.[0]?.note ?? "", /Python/);
+});
+
+test("a field search lists the model and the name it came in as", () => {
+  const hits = searchFields(sampleProject(), "order_status");
+  const found = hits.find((hit) => hit.model === "fct_order_lines" && hit.column === "order_status");
+  assert.ok(found);
+  assert.equal(found?.from, "status");
 });
