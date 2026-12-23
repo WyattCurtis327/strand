@@ -247,4 +247,5 @@ export const DEFAULT_SETTINGS = {
   database: "northline",
   schema: "analytics",
   incremental: false,
+  env: [],
 };

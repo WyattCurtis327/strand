@@ -36,6 +36,7 @@ export function Rail({
   const removeVar = useStrand((s) => s.removeVar);
   const addSource = useStrand((s) => s.addSource);
   const removeSource = useStrand((s) => s.removeSource);
+  const setEnv = useStrand((s) => s.setEnv);
 
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
@@ -50,13 +51,18 @@ export function Rail({
   const [loadIssues, setLoadIssues] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const needle = query.trim().toLowerCase();
-  const models = project.models.filter((model) => !needle || model.name.toLowerCase().includes(needle));
+  const models = project.models.filter((model) => {
+    if (!needle) return true;
+    return model.name.toLowerCase().includes(needle) || (model.folder ?? "").toLowerCase().includes(needle);
+  });
   const readOnly = isReadOnlyProject(project);
   const [projectOpen, setProjectOpen] = useState(() => !readOnly);
   const [referenceOpen, setReferenceOpen] = useState(() => !readOnly);
   const [showModels, setShowModels] = useState(true);
   const [showSources, setShowSources] = useState(false);
   const [showVars, setShowVars] = useState(false);
+  const [showEnv, setShowEnv] = useState(false);
+  const [envDraft, setEnvDraft] = useState("");
   const [openSource, setOpenSource] = useState<string | null>(null);
 
   function choose(name: string) {
@@ -65,10 +71,19 @@ export function Rail({
   }
 
   function applyLoaded(loaded: Awaited<ReturnType<typeof loadGithubProject>>) {
-    loadProject(loaded.project, { database: loaded.database, schema: loaded.schema });
+    loadProject(loaded.project, {
+      database: loaded.database,
+      schema: loaded.schema,
+      env: loaded.envKeys.map((key) => ({ key, value: "" })),
+    });
     setLoadIssues(loaded.issues);
-    const count = loaded.project.models.length;
-    setLoadStatus(`Loaded ${count} model${count === 1 ? "" : "s"} from ${loaded.project.name}.`);
+    const total = loaded.project.models.length;
+    const withSql = loaded.project.models.filter((model) => !model.unloaded).length;
+    setLoadStatus(
+      withSql === total
+        ? `Loaded ${total} model${total === 1 ? "" : "s"} from ${loaded.project.name}.`
+        : `Loaded SQL for ${withSql} of ${total} models from ${loaded.project.name}.`,
+    );
   }
 
   async function onFolder(list: FileList | null) {
@@ -505,6 +520,50 @@ export function Rail({
             )}
           </div>
         </PaneSection>
+        <PaneSection
+          title="Environment"
+          count={(settings.env ?? []).length}
+          open={showEnv}
+          onToggle={() => setShowEnv((value) => !value)}
+        >
+          <div className="max-h-64 overflow-auto px-3 pb-3">
+            <p className="px-1 text-sm text-subtle">Values for env_var(). They stay in this browser and are not written to the project.</p>
+            <ul className="mt-2 space-y-2 px-1">
+              {(settings.env ?? []).map((row) => (
+                <li key={row.key} className="flex gap-2">
+                  <span className="flex h-11 min-w-0 flex-1 items-center truncate font-mono text-sm text-muted">{row.key}</span>
+                  <input
+                    value={row.value}
+                    onChange={(event) => setEnv(row.key, event.target.value)}
+                    aria-label={`${row.key} value`}
+                    placeholder="value"
+                    className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+                  />
+                </li>
+              ))}
+            </ul>
+            {(settings.env ?? []).length === 0 ? <p className="mt-2 px-1 text-sm text-subtle">No env_var() calls were found.</p> : null}
+            <form
+              className="mt-2 flex gap-2 px-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const key = envDraft.trim();
+                if (!key) return;
+                setEnv(key, "");
+                setEnvDraft("");
+              }}
+            >
+              <input
+                value={envDraft}
+                onChange={(event) => setEnvDraft(event.target.value)}
+                aria-label="Environment variable name"
+                placeholder="DBT_LANDING_CATALOG"
+                className={cx(controlClass, "min-w-0 flex-1 font-mono")}
+              />
+              <Button type="submit">Add</Button>
+            </form>
+          </div>
+        </PaneSection>
       </div>
       <div className="flex gap-2 border-t border-border p-3">
         <input
@@ -731,7 +790,9 @@ function ModelBranch({
               )}
             >
               <span className="truncate font-mono text-sm">{model.name}</span>
-              <span className="shrink-0 text-sm text-subtle">{LAYER_LABEL[inferLayer(model.name)]}</span>
+              <span className="shrink-0 text-sm text-subtle">
+                {model.unloaded ? "not loaded" : LAYER_LABEL[inferLayer(model.name)]}
+              </span>
             </button>
           </li>
         );

@@ -29,6 +29,9 @@ export function CompileView() {
             {compiled.config.uniqueKey ? ` · ${compiled.config.uniqueKey}` : ""}
           </p>
           <h1 className="truncate font-mono text-lg font-medium tracking-tight">{model.name}</h1>
+          {model.unloaded ? (
+            <p className="mt-1 max-w-xl text-sm text-muted">This model is listed so you can find it. Its SQL was not loaded.</p>
+          ) : null}
         </div>
         <p className="max-w-xl text-sm text-subtle">
           {compiled.sawIncremental

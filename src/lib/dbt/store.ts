@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import { isReadOnlyProject, type CompileSettings, type ModelDef, type Project, type SourceDef } from "./compile";
+import { isReadOnlyProject, renderSnippet, type CompileSettings, type ModelDef, type Project, type SourceDef } from "./compile";
 import { DEFAULT_SETTINGS, sampleProject } from "./sample";
 
 export type TabId = "compile" | "lineage" | "docs";
@@ -22,6 +22,7 @@ type StrandState = {
   deleteModel: (name: string) => void;
   importModels: (models: { name: string; sql: string }[]) => void;
   loadProject: (project: Project, patch?: Partial<CompileSettings>) => void;
+  setEnv: (key: string, value: string) => void;
   updateVar: (index: number, patch: { key?: string; value?: string }) => void;
   addVar: () => void;
   removeVar: (index: number) => void;
@@ -65,6 +66,35 @@ function storage(): Storage {
 }
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function applyTemplates(project: Project, settings: CompileSettings): { project: Project; settings: CompileSettings } {
+  const render = (template?: string) => (template ? renderSnippet(template, settings, project.vars).text : "");
+  const nextSettings = { ...settings };
+  if (project.databaseTemplate) {
+    const rendered = render(project.databaseTemplate);
+    if (rendered) nextSettings.database = rendered;
+  }
+  if (project.schemaTemplate) {
+    const rendered = render(project.schemaTemplate);
+    if (rendered) nextSettings.schema = rendered;
+  }
+  return {
+    settings: nextSettings,
+    project: {
+      ...project,
+      models: project.models.map((model) => ({
+        ...model,
+        ...(model.databaseTemplate ? { database: render(model.databaseTemplate) || model.database } : {}),
+        ...(model.schemaTemplate ? { schema: render(model.schemaTemplate) || model.schema } : {}),
+      })),
+      sources: project.sources.map((source) => ({
+        ...source,
+        ...(source.databaseTemplate ? { database: render(source.databaseTemplate) || source.database } : {}),
+        ...(source.schemaTemplate ? { schema: render(source.schemaTemplate) || source.schema } : {}),
+      })),
+    },
+  };
+}
 
 function settingsForModel(settings: CompileSettings, model: ModelDef | undefined): CompileSettings {
   if (!model) return settings;
@@ -155,17 +185,29 @@ export const useStrand = create<StrandState>()(
       },
       loadProject: (project, patch) => {
         const selected =
-          project.models.find((model) => /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
+          project.models.find((model) => !model.unloaded && /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
+          project.models.find((model) => !model.unloaded)?.name ??
           project.models[0]?.name ??
           "";
         const model = project.models.find((item) => item.name === selected);
-        const settings = settingsForModel(patch ? { ...get().settings, ...patch } : get().settings, model);
+        const base = patch ? { ...get().settings, ...patch, env: patch.env ?? get().settings.env ?? [] } : get().settings;
+        const applied = applyTemplates(project, { ...base, env: base.env ?? [] });
+        const settings = settingsForModel(applied.settings, model);
         set({
-          project,
+          project: applied.project,
           selected,
           tab: "compile",
           settings,
         });
+      },
+      setEnv: (key, value) => {
+        const current = get().settings.env ?? [];
+        const env = current.some((row) => row.key === key)
+          ? current.map((row) => (row.key === key ? { ...row, value } : row))
+          : [...current, { key, value }];
+        const applied = applyTemplates(get().project, { ...get().settings, env });
+        const model = applied.project.models.find((item) => item.name === get().selected);
+        set({ project: applied.project, settings: settingsForModel(applied.settings, model) });
       },
       updateVar: (index, patch) => {
         if (isReadOnlyProject(get().project)) return;

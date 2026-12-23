@@ -1,5 +1,5 @@
 import { parse, parseAllDocuments } from "yaml";
-import { extractConfig, renderSnippet, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
+import { extractConfig, renderSnippet, type MacroDef, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
 
 export type TextFile = { path: string; text: string };
 
@@ -15,10 +15,11 @@ export type LoadedProject = {
   database: string;
   schema: string;
   issues: string[];
+  envKeys: string[];
 };
 
-const MAX_SQL = 600;
-const MAX_SQL_BYTES = 3_500_000;
+const MAX_SQL = 4000;
+const MAX_SQL_BYTES = 16_000_000;
 const MAX_BYTES = 250_000;
 const SKIP_DIRS = new Set(["target", "dbt_packages", "dbt_internal_packages", "node_modules", ".git", "logs", ".venv"]);
 
@@ -281,7 +282,12 @@ function inPaths(path: string, roots: string[]): boolean {
   });
 }
 
-export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReference, hintedDir = ""): LoadedProject {
+export function projectFromFiles(
+  rawFiles: TextFile[],
+  reference: ProjectReference,
+  hintedDir = "",
+  options?: { modelLimit?: number; byteBudget?: number },
+): LoadedProject {
   const files = rawFiles
     .map((file) => ({ path: normalizePath(file.path), text: file.text }))
     .filter((file) => file.path && !file.path.split("/").includes("target") && !file.path.split("/").includes("dbt_packages"));
@@ -329,27 +335,58 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       return /\.sql$/i.test(rel) && inPaths(rel, docPaths);
     })
     .sort((a, b) => a.path.localeCompare(b.path));
-  const picked = pickSqlFiles(sql, MAX_SQL, MAX_SQL_BYTES);
+  const picked = pickSqlFiles(sql, options?.modelLimit ?? MAX_SQL, options?.byteBudget ?? MAX_SQL_BYTES);
+  const docBodies = new Map<string, string>();
+  const macros: MacroDef[] = [];
+  const envKeys = new Set<string>();
+  for (const file of relevant) {
+    readDocBlocks(file.text, docBodies);
+    envKeysIn(file.text, envKeys);
+    const rel = relative(file.path, root);
+    if (/\.sql$/i.test(rel) && inPaths(rel, spec.macroPaths)) macros.push(...parseMacros(file.text));
+  }
+  for (const source of sources) {
+    source.description = fillDoc(source.description, docBodies);
+    if (source.columns) source.columns = source.columns.map((column) => ({ ...column, description: fillDoc(column.description, docBodies) }));
+    const database = settleLocation(source.database, issues);
+    const schema = settleLocation(source.schema, issues);
+    if (database.text) source.database = database.text;
+    if (database.template) source.databaseTemplate = database.template;
+    if (schema.text) source.schema = schema.text;
+    if (schema.template) source.schemaTemplate = schema.template;
+  }
   if (picked.omitted > 0) {
     issues.push(
-      `Scanned every folder. Loaded ${picked.files.length} of ${sql.length} models so each directory is represented. Narrow the folder if you need the rest.`,
+      `Loaded ${picked.files.length} of ${sql.length} models with SQL. The rest are listed so search can find them, without their SQL.`,
     );
   }
   const taken = new Set<string>();
   const models: ModelDef[] = [];
-  for (const file of picked.files) {
+  const pickedSet = new Set(picked.files);
+  for (const file of sql) {
+    const loaded = pickedSet.has(file);
     const stem = file.path.split("/").pop()?.replace(/\.sql$/i, "") ?? "model";
     let name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(stem) ? stem : stem.replace(/[^A-Za-z0-9_]/g, "_");
     if (!/^[A-Za-z_]/.test(name)) name = `model_${name}`;
     if (taken.has(name)) {
       let n = 2;
       while (taken.has(`${name}_${n}`)) n += 1;
-      issues.push(`${name} is defined more than once. The extra file is loaded as ${name}_${n}.`);
+      if (loaded) issues.push(`${name} is defined more than once. The extra file is loaded as ${name}_${n}.`);
       name = `${name}_${n}`;
     }
     taken.add(name);
     const doc = described.get(stem) ?? described.get(name);
     const folder = modelFolder(relative(file.path, root), docPaths);
+    if (!loaded) {
+      models.push({
+        name,
+        sql: "",
+        description: doc ? fillDoc(doc.description, docBodies) : "SQL was not loaded.",
+        folder,
+        unloaded: true,
+      });
+      continue;
+    }
     const fromPath = locationAlong(spec.modelConfig, folder);
     const fromSql = extractConfig(file.text, {
       dialect: "databricks",
@@ -357,17 +394,21 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       database: spec.database || "",
       schema: spec.schema || "",
       incremental: false,
+      env: [],
     });
     const schema = settleLocation(fromSql.schema || doc?.schema || fromPath.schema || spec.schema, issues);
     const catalog = settleLocation(fromSql.database || doc?.database || fromPath.database || spec.database, issues);
+    const columns = doc?.columns?.map((column) => ({ ...column, description: fillDoc(column.description, docBodies) }));
     models.push({
       name,
       sql: file.text,
-      description: doc?.description ?? "",
-      columns: doc?.columns?.length ? doc.columns : undefined,
+      description: fillDoc(doc?.description ?? "", docBodies),
+      columns: columns?.length ? columns : undefined,
       folder,
-      ...(schema ? { schema } : {}),
-      ...(catalog ? { database: catalog } : {}),
+      ...(schema.text ? { schema: schema.text } : {}),
+      ...(schema.template ? { schemaTemplate: schema.template } : {}),
+      ...(catalog.text ? { database: catalog.text } : {}),
+      ...(catalog.template ? { databaseTemplate: catalog.template } : {}),
     });
   }
 
@@ -375,9 +416,10 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
     issues.unshift("No models or sources were found. Point at the folder that contains dbt_project.yml.");
   }
 
-  const database = settleLocation(spec.database || sources.find((source) => source.database)?.database || spec.name, issues) || spec.name;
+  const database = settleLocation(spec.database || sources.find((source) => source.database)?.database || spec.name, issues);
+  const schema = settleLocation(spec.schema, issues);
   for (const source of sources) {
-    if (!source.database) source.database = database;
+    if (!source.database) source.database = database.text || spec.name;
   }
 
   return {
@@ -386,11 +428,16 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
       models,
       sources,
       vars: spec.vars,
+      macros,
+      docs: [...docBodies].map(([name, body]) => ({ name, body })),
+      ...(database.template ? { databaseTemplate: database.template } : {}),
+      ...(schema.template ? { schemaTemplate: schema.template } : {}),
       reference,
     },
-    database,
-    schema: settleLocation(spec.schema, issues) || "analytics",
+    database: database.text || spec.name,
+    schema: schema.text || "analytics",
     issues,
+    envKeys: [...envKeys].sort(),
   };
 }
 
@@ -431,20 +478,79 @@ export function pickSqlFiles(files: TextFile[], limit = MAX_SQL, byteBudget = MA
   return { files: picked, omitted: files.length - picked.length };
 }
 
-function settleLocation(value: string | null | undefined, issues: string[]): string | null {
-  if (!value) return null;
-  if (!value.includes("{{") && !value.includes("{%")) return value;
+function settleLocation(value: string | null | undefined, issues: string[]): { text: string | null; template?: string } {
+  if (!value) return { text: null };
+  if (!value.includes("{{") && !value.includes("{%")) return { text: value };
   const rendered = renderSnippet(value, {
     dialect: "databricks",
     targetName: "dev",
     database: "",
     schema: "",
     incremental: false,
+    env: [],
   });
   for (const warning of rendered.warnings) {
     if (!issues.includes(warning)) issues.push(warning);
   }
-  return rendered.text || null;
+  return { text: rendered.text || null, template: value };
+}
+
+export function parseMacros(text: string): MacroDef[] {
+  const found: MacroDef[] = [];
+  const re = /\{%\s*macro\s+([A-Za-z_][\w]*)\s*(?:\(([\s\S]*?)\))?\s*%\}([\s\S]*?)\{%\s*endmacro\s*%\}/gi;
+  for (const match of text.matchAll(re)) {
+    found.push({ name: match[1], params: splitMacroParams(match[2] ?? ""), body: match[3] });
+  }
+  return found;
+}
+
+function splitMacroParams(raw: string): { name: string; defaultSql?: string }[] {
+  const parts: string[] = [];
+  let current = "";
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  for (const c of raw) {
+    if (quote) {
+      current += c;
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      current += c;
+      continue;
+    }
+    if (c === "(" || c === "[") depth += 1;
+    else if (c === ")" || c === "]") depth = Math.max(0, depth - 1);
+    if (c === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += c;
+  }
+  if (current.trim()) parts.push(current);
+  return parts.flatMap((part) => {
+    const eq = part.indexOf("=");
+    const name = (eq === -1 ? part : part.slice(0, eq)).trim();
+    if (!/^[A-Za-z_]\w*$/.test(name)) return [];
+    const defaultSql = eq === -1 ? undefined : part.slice(eq + 1).trim();
+    return [{ name, ...(defaultSql ? { defaultSql } : {}) }];
+  });
+}
+
+function readDocBlocks(text: string, into: Map<string, string>) {
+  const re = /\{%\s*docs\s+([A-Za-z_][\w]*)\s*%\}([\s\S]*?)\{%\s*enddocs\s*%\}/gi;
+  for (const match of text.matchAll(re)) into.set(match[1], match[2].trim());
+}
+
+function fillDoc(text: string, docs: Map<string, string>): string {
+  if (!text.includes("doc(")) return text;
+  return text.replace(/\{\{\s*doc\(\s*['"]([A-Za-z_][\w]*)['"]\s*\)\s*\}\}/g, (whole, name: string) => docs.get(name) ?? whole);
+}
+
+function envKeysIn(text: string, into: Set<string>) {
+  for (const match of text.matchAll(/env_var\(\s*['"]([^'"]+)['"]/g)) into.add(match[1]);
 }
 
 function locationAlong(
@@ -546,7 +652,7 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     if ((item.size ?? 0) > MAX_BYTES) return false;
     const path = item.path;
     if (path.split("/").includes("dbt_packages") || path.split("/").includes("target")) return false;
-    return /(^|\/)dbt_project\.ya?ml$/i.test(path) || /(^|\/)packages\.ya?ml$/i.test(path) || /\.(sql|ya?ml)$/i.test(path);
+    return /(^|\/)dbt_project\.ya?ml$/i.test(path) || /(^|\/)packages\.ya?ml$/i.test(path) || /\.(sql|ya?ml|md)$/i.test(path);
   });
   const rootGuess = chooseRoot(
     wanted.filter((item) => item.path && /dbt_project\.ya?ml$/i.test(item.path)).map((item) => ({ path: item.path ?? "", text: "" })),
@@ -568,7 +674,7 @@ export async function loadGithubProject(input: string, branch = ""): Promise<Loa
     .filter((path) => path && underRoot(path, root) && path !== projectPath)
     .filter((path) => {
       const rel = relative(path, root);
-      if (/packages\.ya?ml$/i.test(rel)) return true;
+      if (/packages\.ya?ml$/i.test(rel) || /\.md$/i.test(rel)) return true;
       return /\.(sql|ya?ml)$/i.test(rel) && inPaths(rel, keep);
     });
   const files: TextFile[] = [...seed];
@@ -614,7 +720,7 @@ export async function readDirectory(entry: DirectoryEntry, prefix: string, out: 
       continue;
     }
     const path = prefix ? `${prefix}/${name}` : name;
-    if (!/\.(sql|ya?ml)$/i.test(path)) continue;
+    if (!/\.(sql|ya?ml|md)$/i.test(path)) continue;
     const file = await child.getFile?.();
     if (!file || file.size > MAX_BYTES) continue;
     out.push({ path, text: await file.text() });
@@ -628,7 +734,7 @@ export async function readChosenFiles(list: FileList): Promise<TextFile[]> {
   for (const file of files) {
     const named = file as File & { webkitRelativePath?: string };
     const path = named.webkitRelativePath || file.name;
-    if (!/\.(sql|ya?ml)$/i.test(path)) continue;
+    if (!/\.(sql|ya?ml|md)$/i.test(path)) continue;
     if (file.size > MAX_BYTES) continue;
     out.push({ path, text: await file.text() });
   }

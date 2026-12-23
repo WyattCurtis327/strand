@@ -6,6 +6,7 @@ export type CompileSettings = {
   database: string;
   schema: string;
   incremental: boolean;
+  env: { key: string; value: string }[];
 };
 
 export type SourceDef = {
@@ -18,6 +19,8 @@ export type SourceDef = {
   columns?: { name: string; description: string }[];
   loadedAt?: string;
   freshness?: string;
+  databaseTemplate?: string;
+  schemaTemplate?: string;
 };
 
 export type ModelDef = {
@@ -30,6 +33,16 @@ export type ModelDef = {
   /** Catalog. dbt calls this database. */
   database?: string;
   schema?: string;
+  databaseTemplate?: string;
+  schemaTemplate?: string;
+  /** Listed so search can find it, but the SQL was not loaded. */
+  unloaded?: boolean;
+};
+
+export type MacroDef = {
+  name: string;
+  params: { name: string; defaultSql?: string }[];
+  body: string;
 };
 
 export type ProjectReference = {
@@ -43,6 +56,10 @@ export type Project = {
   models: ModelDef[];
   sources: SourceDef[];
   vars: { key: string; value: string }[];
+  macros?: MacroDef[];
+  docs?: { name: string; body: string }[];
+  databaseTemplate?: string;
+  schemaTemplate?: string;
   reference?: ProjectReference;
 };
 
@@ -108,6 +125,9 @@ type Ctx = {
   sourceRefs: { source: string; table: string }[];
   packageRefs: { package: string; model: string }[];
   projectName: string;
+  macros: MacroDef[];
+  docs: Map<string, string>;
+  macroDepth: number;
 };
 
 const EMPTY_CONFIG = (): ModelConfig => ({
@@ -792,6 +812,33 @@ function strftime(format: string): string {
   return format.replace(/%[YmdHMS%f%]/g, (token) => tokens[token] ?? token);
 }
 
+function findMacro(name: string, ctx: Ctx): MacroDef | undefined {
+  const short = name.split(".").pop()?.toLowerCase() ?? name.toLowerCase();
+  return ctx.macros.find((macro) => macro.name.toLowerCase() === name.toLowerCase() || macro.name.toLowerCase() === short);
+}
+
+function bindMacroArg(param: MacroDef["params"][number], args: { pos: Val[]; named: Record<string, Val> }, index: number, ctx: Ctx): Val {
+  if (args.named[param.name]) return args.named[param.name];
+  if (args.pos[index]) return args.pos[index];
+  if (param.defaultSql) return evalSafe(param.defaultSql, ctx);
+  return { t: "null" };
+}
+
+function expandMacro(macro: MacroDef, args: { pos: Val[]; named: Record<string, Val> }, ctx: Ctx): Val {
+  if (ctx.macroDepth > 12) {
+    warnOnce(ctx, `${macro.name}() nested too deeply, so the call is left in place.`);
+    return { t: "sql", v: renderCall(macro.name, args) };
+  }
+  const scope: Scope = { ...ctx.scope };
+  macro.params.forEach((param, index) => {
+    scope[param.name] = bindMacroArg(param, args, index, ctx);
+  });
+  const child: Ctx = { ...ctx, scope, macroDepth: ctx.macroDepth + 1, loop: null };
+  const buf = { out: "" };
+  renderUntil({ buf, i: 0 }, lex(macro.body), child, new Set());
+  return { t: "sql", v: buf.out.trim() };
+}
+
 function surrogate(cols: string[], dialect: Dialect): string {
   const castType =
     dialect === "snowflake" ? "varchar" : dialect === "postgres" ? "text" : "string";
@@ -851,9 +898,21 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
   if (fn === "env_var") {
     const key = valText(args.pos[0] ?? { t: "str", v: "" });
     if (!key) throw new ParseError("env_var() needs a name");
+    const found = (ctx.settings.env ?? []).find((row) => row.key === key && row.value !== "");
+    if (found) return { t: "str", v: found.value };
     if (args.pos[1]) return args.pos[1];
     warnOnce(ctx, `env_var('${key}') is not set in Strand. Using ${key}.`);
     return { t: "str", v: key };
+  }
+  if (fn === "doc") {
+    const key = valText(args.pos[0] ?? { t: "str", v: "" });
+    if (!key) throw new ParseError("doc() needs a name");
+    const text = ctx.docs.get(key);
+    if (text == null) {
+      warnOnce(ctx, `doc('${key}') was not found.`);
+      return { t: "str", v: "" };
+    }
+    return { t: "str", v: text };
   }
   if (fn === "adapter.get_columns_in_relation") {
     warnOnce(ctx, "adapter.get_columns_in_relation() needs the warehouse, so no columns are listed.");
@@ -872,6 +931,8 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     return { t: "sql", v: surrogate(cols, ctx.settings.dialect) };
   }
   if (fn === "this") return { t: "sql", v: currentRelation(ctx) };
+  const macro = findMacro(name, ctx);
+  if (macro) return expandMacro(macro, args, ctx);
   warnOnce(ctx, `${name}() is a project macro, so Strand leaves the call in place.`);
   return { t: "sql", v: renderCall(name, args) };
 }
@@ -1210,6 +1271,9 @@ function makeCtx(current: string, project: Project, settings: CompileSettings, m
     sourceRefs: [],
     packageRefs: [],
     projectName: project.name,
+    macros: project.macros ?? [],
+    docs: new Map((project.docs ?? []).map((doc) => [doc.name, doc.body])),
+    macroDepth: 0,
   };
 }
 

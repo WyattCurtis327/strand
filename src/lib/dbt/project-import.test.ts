@@ -129,6 +129,54 @@ models:
   assert.match(compiled.sql, /`northline`\.`bronze`\.`raw_orders`/);
 });
 
+test("macros and docs expand, and models past the cap stay searchable", () => {
+  const loaded = projectFromFiles(
+    [
+      {
+        path: "dbt_project.yml",
+        text: "name: northline\nmodels:\n  northline:\n    +database: \"{{ env_var('DBT_LANDING_CATALOG') }}\"\n",
+      },
+      {
+        path: "macros/keys.sql",
+        text: "{% macro lead_nk(guid, code) %}\nmd5({{ guid }} || {{ code }})\n{% endmacro %}\n",
+      },
+      {
+        path: "models/docs.md",
+        text: "{% docs order_headers %}\nOrder headers from the source.\n{% enddocs %}\n",
+      },
+      {
+        path: "models/sources.yml",
+        text: "sources:\n  - name: erp\n    tables:\n      - name: orders\n        description: \"{{ doc('order_headers') }}\"\n",
+      },
+      {
+        path: "models/a.sql",
+        text: "select {{ env_var('DBT_LANDING_CATALOG') }} as catalog, {{ lead_nk('a.guid', 'a.code') }} as lead_nk\n",
+      },
+      { path: "models/b.sql", text: "select 2 as order_id\n" },
+    ],
+    { kind: "folder", label: "demo" },
+    "",
+    { modelLimit: 1, byteBudget: 10_000_000 },
+  );
+
+  assert.deepEqual(loaded.envKeys, ["DBT_LANDING_CATALOG"]);
+  assert.match(loaded.project.databaseTemplate ?? "", /DBT_LANDING_CATALOG/);
+  assert.equal(loaded.project.sources[0]?.description, "Order headers from the source.");
+  assert.equal(loaded.project.models.length, 2);
+  assert.ok(loaded.project.models.some((model) => model.unloaded));
+  const compiled = compileModel("a", loaded.project, { ...DEFAULT_SETTINGS, database: loaded.database, schema: loaded.schema });
+  assert.match(compiled.sql, /md5\(a\.guid \|\| a\.code\)/);
+  assert.match(compiled.sql, /DBT_LANDING_CATALOG/);
+  const named = compileModel("a", loaded.project, {
+    ...DEFAULT_SETTINGS,
+    database: loaded.database,
+    schema: loaded.schema,
+    env: [{ key: "DBT_LANDING_CATALOG", value: "landing" }],
+  });
+  assert.match(named.sql, /\blanding\b/);
+  assert.ok(!named.warnings.some((warning) => warning.includes("lead_nk")));
+});
+
 test("pickSqlFiles takes a model from every directory before filling one", () => {
   const picked = pickSqlFiles(
     [
