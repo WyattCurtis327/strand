@@ -39,6 +39,11 @@ vars:
 models:
   northline:
     +schema: marts
+    a:
+      +schema: staging_a
+    b:
+      +database: bronze_cat
+      +schema: staging_b
 `,
       },
       {
@@ -95,9 +100,12 @@ models:
   const staging = loaded.project.models.find((model) => model.name === "stg_orders");
   assert.equal(staging?.description, "Staging orders.");
   assert.equal(staging?.folder, "a");
+  assert.equal(staging?.schema, "staging_a");
   assert.equal(staging?.columns?.[0]?.description, "Primary key.");
   const extra = loaded.project.models.find((model) => model.name === "stg_orders_2");
   assert.equal(extra?.folder, "b");
+  assert.equal(extra?.schema, "staging_b");
+  assert.equal(extra?.database, "bronze_cat");
   assert.equal(loaded.project.sources[0]?.table, "orders");
   assert.equal(loaded.project.sources[0]?.identifier, "raw_orders");
   assert.ok(loaded.project.models.every((model) => !model.sql.includes("select 9")));

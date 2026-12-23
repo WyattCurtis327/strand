@@ -1,5 +1,5 @@
 import { parse, parseAllDocuments } from "yaml";
-import type { ModelDef, Project, ProjectReference, SourceDef } from "./compile";
+import { extractConfig, type ModelDef, type Project, type ProjectReference, type SourceDef } from "./compile.ts";
 
 export type TextFile = { path: string; text: string };
 
@@ -61,6 +61,7 @@ type Spec = {
   vars: { key: string; value: string }[];
   schema: string | null;
   database: string | null;
+  modelConfig: Record<string, unknown> | null;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -121,7 +122,8 @@ function parseDbtProject(text: string): Spec {
     snapshotPaths: stringList(doc["snapshot-paths"]) ?? ["snapshots"],
     vars: flattenVars(doc.vars),
     schema: plusString(projectModels, "schema") ?? plusString(models, "schema"),
-    database: plusString(projectModels, "database") ?? plusString(models, "database"),
+    database: plusString(projectModels, "database") ?? plusString(projectModels, "catalog") ?? plusString(models, "database"),
+    modelConfig: projectModels,
   };
 }
 
@@ -140,7 +142,12 @@ function parsePackages(text: string): string[] {
   return names;
 }
 
-type YamlModel = { description: string; columns: { name: string; description: string }[] };
+type YamlModel = {
+  description: string;
+  columns: { name: string; description: string }[];
+  schema?: string;
+  database?: string;
+};
 
 function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<string, YamlModel> } {
   const sources: SourceDef[] = [];
@@ -184,9 +191,14 @@ function readSchemaDocs(text: string): { sources: SourceDef[]; models: Map<strin
               return [{ name: row.name, description: typeof row.description === "string" ? row.description.trim() : "" }];
             })
           : [];
+        const config = asRecord(block.config);
+        const schema = plusString(config, "schema") ?? undefined;
+        const database = plusString(config, "database") ?? plusString(config, "catalog") ?? undefined;
         models.set(block.name, {
           description: typeof block.description === "string" ? block.description.trim() : "",
           columns,
+          ...(schema ? { schema } : {}),
+          ...(database ? { database } : {}),
         });
       }
     }
@@ -260,6 +272,7 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
         vars: [],
         schema: null,
         database: null,
+        modelConfig: null,
       };
   if (!/^[A-Za-z_]/.test(spec.name)) spec.name = `project_${spec.name}`;
 
@@ -308,12 +321,25 @@ export function projectFromFiles(rawFiles: TextFile[], reference: ProjectReferen
     }
     taken.add(name);
     const doc = described.get(stem) ?? described.get(name);
+    const folder = modelFolder(relative(file.path, root), docPaths);
+    const fromPath = locationAlong(spec.modelConfig, folder);
+    const fromSql = extractConfig(file.text, {
+      dialect: "databricks",
+      targetName: "dev",
+      database: spec.database || "",
+      schema: spec.schema || "",
+      incremental: false,
+    });
+    const schema = fromSql.schema || doc?.schema || fromPath.schema || spec.schema || undefined;
+    const catalog = fromSql.database || doc?.database || fromPath.database || spec.database || undefined;
     models.push({
       name,
       sql: file.text,
       description: doc?.description ?? "",
       columns: doc?.columns?.length ? doc.columns : undefined,
-      folder: modelFolder(relative(file.path, root), docPaths),
+      folder,
+      ...(schema ? { schema } : {}),
+      ...(catalog ? { database: catalog } : {}),
     });
   }
 
@@ -375,6 +401,29 @@ export function pickSqlFiles(files: TextFile[], limit = MAX_SQL, byteBudget = MA
   }
   picked.sort((a, b) => a.path.localeCompare(b.path));
   return { files: picked, omitted: files.length - picked.length };
+}
+
+function locationAlong(
+  node: Record<string, unknown> | null,
+  folder: string,
+): { schema: string | null; database: string | null } {
+  let schema: string | null = null;
+  let database: string | null = null;
+  const apply = (block: Record<string, unknown> | null) => {
+    const nextSchema = plusString(block, "schema");
+    const nextDatabase = plusString(block, "database") ?? plusString(block, "catalog");
+    if (nextSchema) schema = nextSchema;
+    if (nextDatabase) database = nextDatabase;
+  };
+  apply(node);
+  if (!node) return { schema, database };
+  for (const part of folder.split("/").filter(Boolean)) {
+    const next = asRecord(node[part]);
+    if (!next) break;
+    node = next;
+    apply(node);
+  }
+  return { schema, database };
 }
 
 function modelFolder(rel: string, roots: string[]): string {

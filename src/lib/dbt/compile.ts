@@ -24,6 +24,9 @@ export type ModelDef = {
   columns?: { name: string; description: string }[];
   /** Path under the dbt model directory, without the file name. Empty at the root. */
   folder?: string;
+  /** Catalog. dbt calls this database. */
+  database?: string;
+  schema?: string;
 };
 
 export type ProjectReference = {
@@ -51,6 +54,7 @@ export type ModelConfig = {
   uniqueKey: string | null;
   tags: string[];
   schema: string | null;
+  database: string | null;
   alias: string | null;
   incrementalStrategy: string | null;
   extras: { key: string; value: string }[];
@@ -107,6 +111,7 @@ const EMPTY_CONFIG = (): ModelConfig => ({
   uniqueKey: null,
   tags: [],
   schema: null,
+  database: null,
   alias: null,
   incrementalStrategy: null,
   extras: [],
@@ -252,8 +257,9 @@ function relationFor(ctx: Ctx, database: string, schema: string, name: string): 
 
 function currentRelation(ctx: Ctx): string {
   const schema = ctx.config.schema || ctx.settings.schema;
+  const database = ctx.config.database || ctx.settings.database;
   const name = ctx.config.alias || ctx.current;
-  return relationFor(ctx, ctx.settings.database, schema, name);
+  return relationFor(ctx, database, schema, name);
 }
 
 function stringify(v: Val): string {
@@ -652,6 +658,7 @@ function applyConfig(ctx: Ctx, named: Record<string, Val>) {
     else if (key === "tags") {
       ctx.config.tags = val.t === "list" ? val.v.map(valText).filter(Boolean) : valText(val) ? [valText(val)] : [];
     } else if (key === "schema") ctx.config.schema = valText(val) || null;
+    else if (key === "database" || key === "catalog") ctx.config.database = valText(val) || null;
     else if (key === "alias") ctx.config.alias = valText(val) || null;
     else if (key === "incremental_strategy") ctx.config.incrementalStrategy = valText(val) || null;
     else ctx.config.extras.push({ key, value: valText(val) });
@@ -689,8 +696,9 @@ function callFn(name: string, args: { pos: Val[]; named: Record<string, Val> }, 
     const known = ctx.models.get(model);
     if (!known) ctx.warnings.push(`ref('${model}') is not in this project.`);
     const schema = known?.schema || ctx.settings.schema;
+    const database = known?.database || ctx.settings.database;
     const ident = known?.alias || model;
-    return { t: "sql", v: relationFor(ctx, ctx.settings.database, schema, ident) };
+    return { t: "sql", v: relationFor(ctx, database, schema, ident) };
   }
   if (fn === "source") {
     const source = valText(args.pos[0] ?? { t: "str", v: "" });
@@ -1057,7 +1065,10 @@ export function compileModel(modelName: string, project: Project, settings: Comp
   const sql = model?.sql ?? "";
   const models = new Map<string, ModelConfig>();
   for (const item of project.models) {
-    models.set(item.name, extractConfig(item.sql, settings));
+    const config = extractConfig(item.sql, settings);
+    if (!config.schema && item.schema) config.schema = item.schema;
+    if (!config.database && item.database) config.database = item.database;
+    models.set(item.name, config);
   }
   const ctx = makeCtx(modelName, project, settings, models);
   ctx.config = models.get(modelName) ?? EMPTY_CONFIG();

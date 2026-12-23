@@ -5,6 +5,21 @@ import { compileModel } from "./compile.ts";
 import { buildLineage } from "./lineage.ts";
 import { DEFAULT_SETTINGS, sampleProject } from "./sample.ts";
 
+test("ref uses that model's catalog and schema", () => {
+  const project = sampleProject();
+  const orders = project.models.find((model) => model.name === "stg_orders");
+  assert.ok(orders);
+  orders.database = "lake";
+  orders.schema = "staging";
+  const compiled = compileModel("dim_customers", project, {
+    ...DEFAULT_SETTINGS,
+    database: "northline",
+    schema: "analytics",
+  });
+  assert.match(compiled.sql, /`lake`\.`staging`\.`stg_orders`/);
+  assert.match(compiled.sql, /`northline`\.`analytics`\.`stg_customers`/);
+});
+
 test("northline models compile on databricks", () => {
   const project = sampleProject();
   const settings = { ...DEFAULT_SETTINGS };

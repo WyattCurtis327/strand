@@ -66,6 +66,15 @@ function storage(): Storage {
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+function settingsForModel(settings: CompileSettings, model: ModelDef | undefined): CompileSettings {
+  if (!model) return settings;
+  return {
+    ...settings,
+    ...(model.database ? { database: model.database } : {}),
+    ...(model.schema ? { schema: model.schema } : {}),
+  };
+}
+
 export const useStrand = create<StrandState>()(
   persist(
     (set, get) => ({
@@ -76,7 +85,10 @@ export const useStrand = create<StrandState>()(
       hydrated: false,
       setHydrated: (hydrated) => set({ hydrated }),
       setTab: (tab) => set({ tab }),
-      setSelected: (selected) => set({ selected }),
+      setSelected: (selected) => {
+        const model = get().project.models.find((item) => item.name === selected);
+        set({ selected, settings: settingsForModel(get().settings, model) });
+      },
       updateSettings: (patch) => set({ settings: { ...get().settings, ...patch } }),
       renameProject: (name) => {
         if (isReadOnlyProject(get().project)) return;
@@ -146,11 +158,13 @@ export const useStrand = create<StrandState>()(
           project.models.find((model) => /^(fct_|dim_|mart_|rpt_)/.test(model.name))?.name ??
           project.models[0]?.name ??
           "";
+        const model = project.models.find((item) => item.name === selected);
+        const settings = settingsForModel(patch ? { ...get().settings, ...patch } : get().settings, model);
         set({
           project,
           selected,
           tab: "compile",
-          settings: patch ? { ...get().settings, ...patch } : get().settings,
+          settings,
         });
       },
       updateVar: (index, patch) => {
