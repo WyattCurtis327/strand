@@ -560,7 +560,8 @@ class Parser {
       const c = this.s[this.i];
       if (c === "\\") {
         const n = this.s[this.i + 1] ?? "";
-        out += n;
+        const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t", "\\": "\\", "'": "'", '"': '"' };
+        out += n in escapes ? escapes[n] : n;
         this.i += 2;
         continue;
       }

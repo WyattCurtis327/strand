@@ -99,6 +99,17 @@ kept
   assert.match(result.sql, /kept/);
 });
 
+test("jinja string escapes become real whitespace", () => {
+  const project = sampleProject();
+  project.models.push({
+    name: "col_list",
+    description: "",
+    sql: `{{ ['segment_key', 'conversation_id'] | join(',\\n') }}`,
+  });
+  const result = compileModel("col_list", project, { ...DEFAULT_SETTINGS });
+  assert.equal(result.sql, "segment_key,\nconversation_id");
+});
+
 test("fct write-up names the grain, columns, and upstream", () => {
   const project = sampleProject();
   const compiled = compileModel("fct_order_lines", project, { ...DEFAULT_SETTINGS });
