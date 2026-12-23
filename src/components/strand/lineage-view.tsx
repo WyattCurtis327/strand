@@ -12,10 +12,6 @@ const VIA: Record<ColumnVia, string> = {
   here: "defined here",
 };
 
-function columnLabel(step: ColumnStep): string {
-  return `${step.label}.${step.column}`;
-}
-
 export function LineageView() {
   const project = useStrand((s) => s.project);
   const selected = useStrand((s) => s.selected);
@@ -24,6 +20,8 @@ export function LineageView() {
   const settings = useStrand((s) => s.settings);
   const [scope, setScope] = useState<"model" | "project">("model");
   const [column, setColumn] = useState("");
+  const [pathIndex, setPathIndex] = useState(0);
+  const columnLock = useRef(false);
   const focus = selected || project.models[0]?.name || "";
   const graph = useMemo(
     () => buildLineage(project, scope === "model" ? focus : undefined),
@@ -91,7 +89,12 @@ export function LineageView() {
   }, [graph.width, graph.height, graph.nodes.length]);
 
   useEffect(() => {
+    if (columnLock.current) {
+      columnLock.current = false;
+      return;
+    }
     setColumn("");
+    setPathIndex(0);
   }, [focus]);
 
   useEffect(() => {
@@ -122,6 +125,19 @@ export function LineageView() {
   }, []);
 
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  const shownPath = trace?.paths[Math.min(pathIndex, Math.max(0, (trace?.paths.length ?? 1) - 1))] ?? [];
+  const columnOn = (id: string) => {
+    const names: string[] = [];
+    for (const step of shownPath) if (step.id === id && !names.includes(step.column)) names.push(step.column);
+    for (const step of trace?.downstream ?? []) if (step.id === id && !names.includes(step.column)) names.push(step.column);
+    return names;
+  };
+  function openColumn(step: ColumnStep) {
+    columnLock.current = true;
+    setColumn(step.column);
+    setPathIndex(0);
+    if (step.kind === "model") setSelected(step.id);
+  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-col md:h-full">
@@ -187,53 +203,7 @@ export function LineageView() {
         </Button>
         <p className="text-sm text-muted">Drag to pan.</p>
       </div>
-      {column && trace ? (
-        <div className="max-h-52 space-y-3 overflow-auto border-b border-border px-4 py-3">
-          {trace.paths.length === 0 ? <p className="text-sm text-muted">This column is calculated here, with no upstream column named in the SQL.</p> : null}
-          {trace.paths.slice(0, 4).map((steps) => (
-            <ol key={steps.map(columnLabel).join(">")} className="flex flex-wrap items-center gap-1">
-              {steps.map((step, index) => (
-                <li key={`${step.id}.${step.column}.${index}`} className="flex items-center gap-1">
-                  {index > 0 ? <span className="text-sm text-subtle">→</span> : null}
-                  {step.kind === "model" ? (
-                    <button
-                      type="button"
-                      onClick={() => setSelected(step.id)}
-                      className={cx(
-                        "h-9 max-w-72 truncate rounded-sm border px-2 font-mono text-sm",
-                        step.id === focus ? "border-accent bg-surface-2 text-fg" : "border-border text-muted hover:text-fg",
-                      )}
-                      title={step.via === "here" ? undefined : `${VIA[step.via]}${step.expression ? `: ${step.expression}` : ""}`}
-                    >
-                      {columnLabel(step)}
-                    </button>
-                  ) : (
-                    <span className="inline-flex h-9 items-center font-mono text-sm text-subtle">{columnLabel(step)}</span>
-                  )}
-                </li>
-              ))}
-            </ol>
-          ))}
-          {trace.downstream.length ? (
-            <div className="text-sm text-muted">
-              Continues into{" "}
-              {trace.downstream.map((step, index) => (
-                <button
-                  key={`${step.id}.${step.column}`}
-                  type="button"
-                  onClick={() => setSelected(step.id)}
-                  className="font-mono text-fg underline-offset-4 hover:underline"
-                  title={`${VIA[step.via]}${step.expression ? `: ${step.expression}` : ""}`}
-                >
-                  {columnLabel(step)}
-                  {index < trace.downstream.length - 1 ? ", " : ""}
-                </button>
-              ))}
-              .
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <div
         ref={frame}
         className="relative h-[52dvh] min-h-64 overflow-hidden bg-bg md:h-auto md:min-h-0 md:flex-1"
@@ -290,8 +260,8 @@ export function LineageView() {
                     d={`M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`}
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth={active ? 1.6 : 1}
-                    className={active && onColumn ? "text-line" : "text-border"}
+                    strokeWidth={column && onColumn ? 2 : active ? 1.6 : 1}
+                    className={column && onColumn ? "text-accent" : active ? "text-line" : "text-border"}
                   />
                 );
               })}
@@ -321,7 +291,13 @@ export function LineageView() {
                 >
                   <span className="truncate font-mono text-sm text-fg">{node.title}</span>
                   <span className="truncate text-sm text-subtle">
-                    {node.kind === "source" ? `${node.sub} source` : node.kind === "package" ? `${node.sub} project` : node.sub}
+                    {column && columnOn(node.id).length
+                      ? columnOn(node.id).join(", ")
+                      : node.kind === "source"
+                        ? `${node.sub} source`
+                        : node.kind === "package"
+                          ? `${node.sub} project`
+                          : node.sub}
                   </span>
                 </button>
               );
@@ -329,6 +305,43 @@ export function LineageView() {
           </div>
         )}
       </div>
+      {column && trace ? (
+        <aside className="max-h-72 overflow-auto border-t border-border md:max-h-none md:w-80 md:shrink-0 md:border-t-0 md:border-l">
+          <div className="flex items-center justify-between gap-2 px-4 pt-3">
+            <h2 className="text-sm font-medium text-fg">Where {column} comes from</h2>
+            {trace.paths.length > 1 ? (
+              <div className="flex items-center gap-1">
+                <Button variant="quiet" onClick={() => setPathIndex((index) => Math.max(0, index - 1))} aria-label="Previous column path">
+                  Prev
+                </Button>
+                <span className="text-sm text-subtle">
+                  {Math.min(pathIndex, trace.paths.length - 1) + 1}/{trace.paths.length}
+                </span>
+                <Button
+                  variant="quiet"
+                  onClick={() => setPathIndex((index) => Math.min(trace.paths.length - 1, index + 1))}
+                  aria-label="Next column path"
+                >
+                  Next
+                </Button>
+              </div>
+            ) : null}
+          </div>
+          {shownPath.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-muted">This column is calculated here, with no upstream column named in the SQL.</p>
+          ) : (
+            <ColumnTrail steps={shownPath} focus={focus} onOpen={openColumn} />
+          )}
+          <h2 className="px-4 pt-2 text-sm font-medium text-fg">Where it goes</h2>
+          {trace.downstream.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-muted">No later model in this project carries this column.</p>
+          ) : (
+            <ColumnTrail steps={trace.downstream} focus={focus} linked={false} onOpen={openColumn} />
+          )}
+        </aside>
+      ) : null}
+      </div>
+      {column ? null : (
       <div className="border-t border-border px-4 py-3">
         <p className="text-sm text-muted">{path.length ? lineageIntro(path) : "Select a model to document its lineage."}</p>
         <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
@@ -353,6 +366,49 @@ export function LineageView() {
           )}
         </div>
       </div>
+      )}
     </div>
+  );
+}
+
+function ColumnTrail({
+  steps,
+  focus,
+  linked = true,
+  onOpen,
+}: {
+  steps: ColumnStep[];
+  focus: string;
+  linked?: boolean;
+  onOpen: (step: ColumnStep) => void;
+}) {
+  return (
+    <ol className="px-4 py-3">
+      {steps.map((step, index) => {
+        const showExpr = step.expression && step.via !== "direct" && step.via !== "here" && step.via !== "star";
+        return (
+          <li key={`${step.id}.${step.column}.${index}`} className="relative pb-3 pl-4 last:pb-0">
+            {linked && index < steps.length - 1 ? <span aria-hidden className="absolute top-3 bottom-0 left-[5px] w-px bg-border" /> : null}
+            <span
+              aria-hidden
+              className={cx("absolute top-1.5 left-0 size-2.5 rounded-full border", step.id === focus ? "border-accent bg-accent" : "border-line bg-bg")}
+            />
+            {step.kind === "model" ? (
+              <button type="button" onClick={() => onOpen(step)} className="block max-w-full text-left">
+                <span className={cx("block truncate font-mono text-sm", step.id === focus ? "text-fg" : "text-muted hover:text-fg")}>{step.column}</span>
+                <span className="block truncate text-sm text-subtle">{step.label}</span>
+              </button>
+            ) : (
+              <p>
+                <span className="block truncate font-mono text-sm text-subtle">{step.column}</span>
+                <span className="block truncate text-sm text-subtle">{step.label}</span>
+              </p>
+            )}
+            <p className="text-sm text-muted">{VIA[step.via]}</p>
+            {showExpr ? <pre className="mt-1 max-h-24 overflow-auto font-mono text-sm leading-relaxed whitespace-pre-wrap text-subtle">{step.expression}</pre> : null}
+          </li>
+        );
+      })}
+    </ol>
   );
 }
