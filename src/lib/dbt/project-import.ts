@@ -84,6 +84,9 @@ type Spec = {
   modelPaths: string[];
   macroPaths: string[];
   snapshotPaths: string[];
+  seedPaths: string[];
+  testPaths: string[];
+  analysisPaths: string[];
   vars: { key: string; value: string }[];
   schema: string | null;
   database: string | null;
@@ -146,6 +149,9 @@ function parseDbtProject(text: string): Spec {
     modelPaths: stringList(doc["model-paths"] ?? doc["source-paths"]) ?? ["models"],
     macroPaths: stringList(doc["macro-paths"]) ?? ["macros"],
     snapshotPaths: stringList(doc["snapshot-paths"]) ?? ["snapshots"],
+    seedPaths: stringList(doc["seed-paths"]) ?? ["seeds"],
+    testPaths: stringList(doc["test-paths"]) ?? ["tests"],
+    analysisPaths: stringList(doc["analysis-paths"]) ?? ["analyses"],
     vars: flattenVars(doc.vars),
     schema: plusString(projectModels, "schema") ?? plusString(models, "schema"),
     database: plusString(projectModels, "database") ?? plusString(projectModels, "catalog") ?? plusString(models, "database"),
@@ -320,6 +326,16 @@ function inPaths(path: string, roots: string[]): boolean {
   });
 }
 
+function resourceKind(rel: string, spec: Spec): "model" | "snapshot" | "macro" | "seed" | "test" | "analysis" | "other" {
+  if (/\.csv$/i.test(rel) && inPaths(rel, spec.seedPaths)) return "seed";
+  if (/\.sql$/i.test(rel) && inPaths(rel, spec.snapshotPaths)) return "snapshot";
+  if (/\.sql$/i.test(rel) && inPaths(rel, spec.testPaths)) return "test";
+  if (/\.sql$/i.test(rel) && inPaths(rel, spec.analysisPaths)) return "analysis";
+  if (/\.sql$/i.test(rel) && inPaths(rel, spec.macroPaths)) return "macro";
+  if (/\.sql$/i.test(rel) && inPaths(rel, spec.modelPaths)) return "model";
+  return "other";
+}
+
 export function projectFromFiles(
   rawFiles: TextFile[],
   reference: ProjectReference,
@@ -341,6 +357,9 @@ export function projectFromFiles(
         modelPaths: ["models"],
         macroPaths: ["macros"],
         snapshotPaths: ["snapshots"],
+        seedPaths: ["seeds"],
+        testPaths: ["tests"],
+        analysisPaths: ["analyses"],
         vars: [],
         schema: null,
         database: null,
@@ -367,7 +386,7 @@ export function projectFromFiles(
   const sql = relevant
     .filter((file) => {
       const rel = relative(file.path, root);
-      return /\.sql$/i.test(rel) && inPaths(rel, docPaths);
+      return /\.sql$/i.test(rel) && inPaths(rel, spec.modelPaths) && !inPaths(rel, spec.snapshotPaths);
     })
     .sort((a, b) => a.path.localeCompare(b.path));
   const picked = pickSqlFiles(sql, options?.modelLimit ?? MAX_SQL, options?.byteBudget ?? MAX_SQL_BYTES);
@@ -466,6 +485,17 @@ export function projectFromFiles(
     });
   }
 
+  const nodes: NonNullable<Project["nodes"]> = [];
+  for (const file of relevant) {
+    if (packageMacroPath(file.path)) continue;
+    const rel = relative(file.path, root);
+    const kind = resourceKind(rel, spec);
+    if (kind !== "snapshot" && kind !== "seed" && kind !== "test" && kind !== "analysis") continue;
+    const stem = rel.split("/").pop()?.replace(/\.(sql|csv)$/i, "") || rel;
+    nodes.push({ kind, name: stem, path: rel });
+  }
+  nodes.sort((a, b) => a.path.localeCompare(b.path));
+
   if (!models.length && !sources.length) {
     issues.unshift("No models or sources were found. Point at the folder that contains dbt_project.yml.");
   }
@@ -484,6 +514,16 @@ export function projectFromFiles(
       vars: spec.vars,
       macros,
       docs: [...docBodies].map(([name, body]) => ({ name, body })),
+      packages: packageNames,
+      layout: {
+        models: spec.modelPaths,
+        macros: spec.macroPaths,
+        snapshots: spec.snapshotPaths,
+        seeds: spec.seedPaths,
+        tests: spec.testPaths,
+        analyses: spec.analysisPaths,
+      },
+      nodes,
       ...(database.template ? { databaseTemplate: database.template } : {}),
       ...(schema.template ? { schemaTemplate: schema.template } : {}),
       reference,
@@ -757,6 +797,15 @@ export async function loadGithubProject(
     }
   }
   await Promise.all(Array.from({ length: Math.min(6, fetchPaths.length) }, () => worker()));
+  const have = new Set(files.map((file) => file.path));
+  const seedPaths = spec?.seedPaths ?? ["seeds"];
+  const listedOnly = [...(spec?.testPaths ?? ["tests"]), ...(spec?.analysisPaths ?? ["analyses"])];
+  for (const item of tree) {
+    if (item.type !== "blob" || !item.path || have.has(item.path) || !underRoot(item.path, root)) continue;
+    const rel = relative(item.path, root);
+    if (/\.csv$/i.test(rel) && inPaths(rel, seedPaths)) files.push({ path: item.path, text: "" });
+    else if (/\.sql$/i.test(rel) && inPaths(rel, listedOnly)) files.push({ path: item.path, text: "" });
+  }
   onProgress?.({ done: total, total: Math.max(total, 1), label: "Reading the project…" });
   await new Promise((resolve) => setTimeout(resolve, 0));
   const sub = resolved.subdir ? `/${resolved.subdir}` : "";
@@ -796,6 +845,15 @@ export async function readDirectory(
       continue;
     }
     const path = prefix ? `${prefix}/${name}` : name;
+    if (/\.csv$/i.test(path)) {
+      out.push({ path, text: "" });
+      onProgress?.({
+        done: out.length,
+        total: 0,
+        label: `Reading ${out.length} file${out.length === 1 ? "" : "s"}…`,
+      });
+      continue;
+    }
     if (!/\.(sql|ya?ml|md)$/i.test(path)) continue;
     if (!keepLoadedFile(path)) continue;
     const file = await child.getFile?.();
@@ -817,9 +875,8 @@ export async function readChosenFiles(list: FileList, onProgress?: (progress: Lo
     const file = files[index];
     const named = file as File & { webkitRelativePath?: string };
     const path = named.webkitRelativePath || file.name;
-    if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES) {
-      out.push({ path, text: await file.text() });
-    }
+    if (/\.csv$/i.test(path)) out.push({ path, text: "" });
+    else if (/\.(sql|ya?ml|md)$/i.test(path) && file.size <= MAX_BYTES) out.push({ path, text: await file.text() });
     onProgress?.({
       done: index + 1,
       total: files.length,

@@ -69,6 +69,19 @@ export type Project = {
   databaseTemplate?: string;
   schemaTemplate?: string;
   reference?: ProjectReference;
+  /** Package names from packages.yml. */
+  packages?: string[];
+  /** Configured resource directories from dbt_project.yml. */
+  layout?: {
+    models: string[];
+    macros: string[];
+    snapshots: string[];
+    seeds: string[];
+    tests: string[];
+    analyses: string[];
+  };
+  /** Resources other than models: snapshots, seeds, tests, and analyses. */
+  nodes?: { kind: "snapshot" | "seed" | "test" | "analysis"; name: string; path: string }[];
 };
 
 /** A folder or GitHub project is viewed in the browser and never written back. */

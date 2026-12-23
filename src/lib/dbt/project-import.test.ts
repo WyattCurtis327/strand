@@ -254,6 +254,44 @@ test("source and model meta are kept from YAML", () => {
   assert.deepEqual(loaded.project.models[0]?.meta, { business_keys: ["lead_id"] });
 });
 
+test("project structure separates models from snapshots, seeds, tests, and analyses", () => {
+  const loaded = projectFromFiles(
+    [
+      {
+        path: "dbt_project.yml",
+        text: `name: northline
+model-paths: [models]
+macro-paths: [macros]
+snapshot-paths: [snapshots]
+seed-paths: [seeds]
+test-paths: [tests]
+analysis-paths: [analyses]
+`,
+      },
+      { path: "packages.yml", text: "packages:\n  - package: dbt-labs/dbt_utils\n" },
+      { path: "models/staging/orders.sql", text: "select 1 as order_id\n" },
+      { path: "snapshots/orders_snapshot.sql", text: "{% snapshot orders_snapshot %}select 1{% endsnapshot %}\n" },
+      { path: "seeds/status_codes.csv", text: "" },
+      { path: "tests/orders_positive.sql", text: "select * from {{ ref('orders') }} where order_id < 0\n" },
+      { path: "analyses/order_shape.sql", text: "select count(*) from {{ ref('orders') }}\n" },
+      { path: "macros/keys.sql", text: "{% macro order_key(col) %}{{ col }}{% endmacro %}\n" },
+    ],
+    { kind: "folder", label: "demo" },
+  );
+  assert.deepEqual(
+    loaded.project.models.map((model) => model.name),
+    ["orders"],
+  );
+  assert.equal(loaded.project.models[0]?.folder, "staging");
+  assert.deepEqual(
+    loaded.project.nodes?.map((node) => `${node.kind}:${node.name}`),
+    ["analysis:order_shape", "seed:status_codes", "snapshot:orders_snapshot", "test:orders_positive"],
+  );
+  assert.deepEqual(loaded.project.packages, ["dbt-labs/dbt_utils"]);
+  assert.equal(loaded.project.macros?.some((macro) => macro.name === "order_key"), true);
+  assert.deepEqual(loaded.project.layout?.seeds, ["seeds"]);
+});
+
 test("readDirectory walks nested folders and skips package builds", async () => {
   const file = (name: string, text: string): DirectoryEntry => ({
     kind: "file",

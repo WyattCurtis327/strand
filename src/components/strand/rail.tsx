@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, UnfoldHorizontal, UnfoldVertical } from "lucide-react";
-import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type SourceDef } from "@/lib/dbt/compile";
+import { inferLayer, isReadOnlyProject, LAYER_LABEL, type ModelDef, type Project, type SourceDef } from "@/lib/dbt/compile";
 import {
   directoryPermission,
   loadGithubProject,
@@ -72,6 +72,7 @@ export function Rail({
   const [projectOpen, setProjectOpen] = useState(() => !readOnly);
   const [referenceOpen, setReferenceOpen] = useState(() => !readOnly);
   const [showModels, setShowModels] = useState(true);
+  const [showStructure, setShowStructure] = useState(false);
   const [showSources, setShowSources] = useState(false);
   const [showVars, setShowVars] = useState(false);
   const [showEnv, setShowEnv] = useState(false);
@@ -398,6 +399,20 @@ export function Rail({
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
         <PaneSection
+          title="Structure"
+          count={
+            project.models.length +
+            (project.macros?.length ?? 0) +
+            project.sources.length +
+            (project.nodes?.length ?? 0) +
+            (project.docs?.length ?? 0)
+          }
+          open={showStructure}
+          onToggle={() => setShowStructure((value) => !value)}
+        >
+          <StructureView project={project} onFilter={setQuery} />
+        </PaneSection>
+        <PaneSection
           title="Models"
           count={project.models.length}
           open={showModels}
@@ -695,6 +710,119 @@ export function Rail({
         </Button>
       </div>
     </aside>
+  );
+}
+
+function structureGroups(project: Project): { id: string; label: string; hint: string; rows: { key: string; label: string; detail: string; filter?: string }[] }[] {
+  const hint = (key: "models" | "macros" | "snapshots" | "seeds" | "tests" | "analyses") => project.layout?.[key]?.join(", ") ?? "";
+  const folders = new Map<string, number>();
+  for (const model of project.models) folders.set(model.folder || "(root)", (folders.get(model.folder || "(root)") ?? 0) + 1);
+  const macros = new Map<string, number>();
+  for (const macro of project.macros ?? []) macros.set(macro.package || project.name, (macros.get(macro.package || project.name) ?? 0) + 1);
+  const sources = new Map<string, number>();
+  for (const source of project.sources) sources.set(source.source, (sources.get(source.source) ?? 0) + 1);
+  const nodes = new Map<string, { name: string; path: string }[]>();
+  for (const node of project.nodes ?? []) {
+    const list = nodes.get(node.kind) ?? [];
+    list.push(node);
+    nodes.set(node.kind, list);
+  }
+  const named = (map: Map<string, number>, filterable = false) =>
+    [...map.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([label, count]) => ({
+        key: label,
+        label,
+        detail: String(count),
+        ...(filterable && label !== "(root)" ? { filter: label } : {}),
+      }));
+  const listed = (kind: string) =>
+    (nodes.get(kind) ?? []).map((node) => ({ key: node.path, label: node.path, detail: "", filter: undefined }));
+  const groups = [
+    { id: "models", label: "models", hint: hint("models"), rows: named(folders, true) },
+    { id: "macros", label: "macros", hint: hint("macros"), rows: named(macros) },
+    { id: "sources", label: "sources", hint: "", rows: named(sources) },
+    { id: "snapshots", label: "snapshots", hint: hint("snapshots"), rows: listed("snapshot") },
+    { id: "seeds", label: "seeds", hint: hint("seeds"), rows: listed("seed") },
+    { id: "tests", label: "tests", hint: hint("tests"), rows: listed("test") },
+    { id: "analyses", label: "analyses", hint: hint("analyses"), rows: listed("analysis") },
+    {
+      id: "docs",
+      label: "docs",
+      hint: "",
+      rows: (project.docs ?? []).map((doc) => ({ key: doc.name, label: doc.name, detail: "", filter: undefined })),
+    },
+    {
+      id: "packages",
+      label: "packages",
+      hint: "",
+      rows: (project.packages ?? []).map((name) => ({ key: name, label: name, detail: "", filter: undefined })),
+    },
+  ];
+  return groups.filter((group) => group.rows.length > 0);
+}
+
+function StructureView({ project, onFilter }: { project: Project; onFilter: (folder: string) => void }) {
+  const groups = useMemo(() => structureGroups(project), [project]);
+  const [open, setOpen] = useState<Set<string>>(() => new Set(["models"]));
+  if (!groups.length) return <p className="px-2 py-3 text-sm text-subtle">Load a dbt project to see how it is laid out.</p>;
+  return (
+    <ul className="max-h-80 overflow-auto px-3 pb-3">
+      {groups.map((group) => {
+        const expanded = open.has(group.id);
+        return (
+          <li key={group.id} className="border-b border-border last:border-b-0">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() =>
+                setOpen((current) => {
+                  const next = new Set(current);
+                  if (next.has(group.id)) next.delete(group.id);
+                  else next.add(group.id);
+                  return next;
+                })
+              }
+              className="flex min-h-10 w-full items-center gap-2 px-1 text-left"
+            >
+              <ChevronRight
+                aria-hidden
+                className={cx("size-4 shrink-0 text-subtle transition-transform", expanded && "rotate-90")}
+                strokeWidth={1.75}
+              />
+              <span className="font-mono text-sm text-fg">{group.label}</span>
+              {group.hint ? <span className="truncate text-sm text-subtle">{group.hint}</span> : null}
+              <span className="ml-auto shrink-0 text-sm text-subtle">
+                {group.rows.reduce((sum, row) => sum + (row.detail ? Number(row.detail) : 1), 0)}
+              </span>
+            </button>
+            {expanded ? (
+              <ul className="pb-2 pl-7">
+                {group.rows.map((row) => (
+                  <li key={row.key}>
+                    {row.filter ? (
+                      <button
+                        type="button"
+                        onClick={() => onFilter(row.filter ?? "")}
+                        className="flex w-full items-center gap-2 rounded-sm px-1 py-1 text-left hover:bg-surface-2"
+                      >
+                        <span className="truncate font-mono text-sm text-fg">{row.label}</span>
+                        {row.detail ? <span className="ml-auto shrink-0 text-sm text-subtle">{row.detail}</span> : null}
+                      </button>
+                    ) : (
+                      <p className="flex items-center gap-2 px-1 py-1">
+                        <span className="truncate font-mono text-sm text-muted">{row.label}</span>
+                        {row.detail ? <span className="ml-auto shrink-0 text-sm text-subtle">{row.detail}</span> : null}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
