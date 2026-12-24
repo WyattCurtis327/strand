@@ -41,3 +41,7 @@ npm run dev
 Open http://localhost:8080.
 
 `npm install` is the only setup step. The same commands work in Terminal on macOS or Linux, and in PowerShell on Windows.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
